@@ -1,4 +1,4 @@
-import { Component, ViewChild, ElementRef, OnInit, AfterViewInit, inject } from '@angular/core';
+import { Component, ViewChild, ElementRef, OnInit, AfterViewInit, HostListener, inject } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { IonButton, IonIcon, LoadingController, AlertController, Platform, ViewWillEnter } from '@ionic/angular/standalone';
 import { Router } from '@angular/router';
@@ -18,9 +18,13 @@ export class EdgeAdjustComponent implements OnInit, AfterViewInit, ViewWillEnter
     @ViewChild('canvas', { static: false })
     canvasRef!: ElementRef<HTMLCanvasElement>;
 
+    @ViewChild('canvasContainer', { static: false })
+    canvasContainerRef!: ElementRef<HTMLDivElement>;
+
     @ViewChild('pageFileInput', { static: false })
     pageFileInput!: ElementRef<HTMLInputElement>;
 
+    // Corners stored in original image pixel space [0..img.width, 0..img.height]
     public corners: Array<{ x: number; y: number }> = [];
     public draggingIndex: number | null = null;
     public imageLoaded = false;
@@ -31,8 +35,23 @@ export class EdgeAdjustComponent implements OnInit, AfterViewInit, ViewWillEnter
     public pageTitle = 'Adjust Corners';
     public processing = false;
 
+    // Zoom & Pan state
+    public zoomLevel = 1.0;
+    public panX = 0;
+    public panY = 0;
+    private baseScale = 1.0;
+    private containerWidth = 0;
+    private containerHeight = 0;
+
+    private isPanning = false;
+    private isPinching = false;
+    private startPinchDistance = 0;
+    private startPinchZoom = 1.0;
+    private pinchMidpoint = { x: 0, y: 0 };
+    private lastTouchPos: { x: number; y: number } | null = null;
+    private lastTapTime = 0;
+
     private img!: HTMLImageElement;
-    private scale = 1;
     private imageData!: string;
     public detectedCorners?: Array<{ x: number; y: number }>;
     private originalName?: string;
@@ -59,7 +78,6 @@ export class EdgeAdjustComponent implements OnInit, AfterViewInit, ViewWillEnter
     }
 
     ngAfterViewInit() {
-        // Load state from service
         const state = this.docService.getEdgeDetectionState();
         if (!state || !state.imageData) {
             console.error('No image data found for edge adjustment');
@@ -69,10 +87,18 @@ export class EdgeAdjustComponent implements OnInit, AfterViewInit, ViewWillEnter
 
         this.loadStateAndInit();
 
-        // Small delay to ensure view is ready
         setTimeout(() => {
             this.loadImage();
         }, 100);
+    }
+
+    @HostListener('window:resize')
+    onResize() {
+        if (this.imageLoaded && this.img) {
+            this.updateDimensions();
+            this.clampPan();
+            this.drawCanvas();
+        }
     }
 
     private loadStateAndInit() {
@@ -101,6 +127,33 @@ export class EdgeAdjustComponent implements OnInit, AfterViewInit, ViewWillEnter
         }
     }
 
+    private updateDimensions() {
+        if (!this.canvasRef || !this.img) return;
+        const container = this.canvasContainerRef?.nativeElement || this.canvasRef.nativeElement.parentElement;
+        const rect = container?.getBoundingClientRect();
+
+        this.containerWidth = Math.max(100, Math.floor(rect?.width || window.innerWidth));
+        this.containerHeight = Math.max(100, Math.floor(rect?.height || (window.innerHeight - 150)));
+
+        // Maximize usable preview area with minimal 14px margin so corner handles fit at 1x
+        const margin = 14;
+        const availW = Math.max(10, this.containerWidth - margin * 2);
+        const availH = Math.max(10, this.containerHeight - margin * 2);
+
+        const imgW = this.img.naturalWidth || this.img.width || 1;
+        const imgH = this.img.naturalHeight || this.img.height || 1;
+
+        // Scale to fit available space while preserving original aspect ratio
+        this.baseScale = Math.min(availW / imgW, availH / imgH);
+
+        const canvas = this.canvasRef.nativeElement;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.round(this.containerWidth * dpr);
+        canvas.height = Math.round(this.containerHeight * dpr);
+        canvas.style.width = `${this.containerWidth}px`;
+        canvas.style.height = `${this.containerHeight}px`;
+    }
+
     private loadImage() {
         if (!this.canvasRef || !this.imageData) {
             return;
@@ -110,45 +163,31 @@ export class EdgeAdjustComponent implements OnInit, AfterViewInit, ViewWillEnter
         this.img.crossOrigin = 'anonymous';
 
         this.img.onload = () => {
-            const canvas = this.canvasRef.nativeElement;
-            const cornerMarkerRadius = 20; // Account for the corner markers
+            this.updateDimensions();
+            const imgW = this.img.naturalWidth || this.img.width;
+            const imgH = this.img.naturalHeight || this.img.height;
 
-            // Calculate scale to fit viewport with margin for corners and bottom actions
-            const maxWidth = window.innerWidth - 80;
-            const maxHeight = window.innerHeight - 360;
-
-            const scaleX = maxWidth / this.img.width;
-            const scaleY = maxHeight / this.img.height;
-            this.scale = Math.min(scaleX, scaleY, 0.85);
-
-            // Set canvas to scaled size with padding for corner markers
-            const displayWidth = this.img.width * this.scale + cornerMarkerRadius * 2;
-            const displayHeight = this.img.height * this.scale + cornerMarkerRadius * 2;
-
-            canvas.width = displayWidth;
-            canvas.height = displayHeight;
-
-            // Store padding offset for drawing
-            const padding = cornerMarkerRadius;
-
-            // Set default corners or use detected ones
             if (this.detectedCorners && this.detectedCorners.length === 4) {
-                // Scale detected corners to canvas size and add padding offset
+                // Detected corners are in original image coordinates
                 this.corners = this.detectedCorners.map(c => ({
-                    x: c.x * this.scale + padding,
-                    y: c.y * this.scale + padding
+                    x: Math.max(0, Math.min(imgW, c.x)),
+                    y: Math.max(0, Math.min(imgH, c.y))
                 }));
             } else {
-                // Default corners (full canvas with padding)
-                const defaultPadding = 30;
+                // Default corners: full image with a small 4% inset
+                const insetX = imgW * 0.04;
+                const insetY = imgH * 0.04;
                 this.corners = [
-                    { x: padding + defaultPadding, y: padding + defaultPadding },
-                    { x: displayWidth - padding - defaultPadding, y: padding + defaultPadding },
-                    { x: displayWidth - padding - defaultPadding, y: displayHeight - padding - defaultPadding },
-                    { x: padding + defaultPadding, y: displayHeight - padding - defaultPadding }
+                    { x: insetX, y: insetY },
+                    { x: imgW - insetX, y: insetY },
+                    { x: imgW - insetX, y: imgH - insetY },
+                    { x: insetX, y: imgH - insetY }
                 ];
             }
 
+            this.zoomLevel = 1.0;
+            this.panX = 0;
+            this.panY = 0;
             this.imageLoaded = true;
             this.drawCanvas();
         };
@@ -161,139 +200,311 @@ export class EdgeAdjustComponent implements OnInit, AfterViewInit, ViewWillEnter
         this.img.src = this.imageData;
     }
 
+    public imageToScreen(corner: { x: number; y: number }): { x: number; y: number } {
+        const currentScale = this.baseScale * this.zoomLevel;
+        const originX = (this.containerWidth - this.img.width * currentScale) / 2 + this.panX;
+        const originY = (this.containerHeight - this.img.height * currentScale) / 2 + this.panY;
+        return {
+            x: originX + corner.x * currentScale,
+            y: originY + corner.y * currentScale
+        };
+    }
+
+    public screenToImage(pt: { x: number; y: number }): { x: number; y: number } {
+        const currentScale = this.baseScale * this.zoomLevel;
+        const originX = (this.containerWidth - this.img.width * currentScale) / 2 + this.panX;
+        const originY = (this.containerHeight - this.img.height * currentScale) / 2 + this.panY;
+        return {
+            x: (pt.x - originX) / currentScale,
+            y: (pt.y - originY) / currentScale
+        };
+    }
+
+    private clampPan() {
+        if (this.zoomLevel <= 1.001) {
+            this.panX = 0;
+            this.panY = 0;
+            return;
+        }
+
+        const currentScale = this.baseScale * this.zoomLevel;
+        const scaledW = this.img.width * currentScale;
+        const scaledH = this.img.height * currentScale;
+
+        // Allow panning so any corner or edge can be centered
+        const maxPanX = Math.max(0, (scaledW - this.containerWidth) / 2 + this.containerWidth * 0.35);
+        const maxPanY = Math.max(0, (scaledH - this.containerHeight) / 2 + this.containerHeight * 0.35);
+
+        this.panX = Math.max(-maxPanX, Math.min(maxPanX, this.panX));
+        this.panY = Math.max(-maxPanY, Math.min(maxPanY, this.panY));
+    }
+
     private drawCanvas() {
-        const canvas = this.canvasRef.nativeElement;
+        const canvas = this.canvasRef?.nativeElement;
+        if (!canvas || !this.img || !this.imageLoaded) return;
+
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         if (!ctx) return;
 
-        const cornerMarkerRadius = 20;
-        const padding = cornerMarkerRadius;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        ctx.save();
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-        // Clear canvas
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        // Fill background
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, this.containerWidth, this.containerHeight);
 
-        // Draw padding background (dark)
-        ctx.fillStyle = '#000';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        const currentScale = this.baseScale * this.zoomLevel;
+        const originX = (this.containerWidth - this.img.width * currentScale) / 2 + this.panX;
+        const originY = (this.containerHeight - this.img.height * currentScale) / 2 + this.panY;
+        const drawW = this.img.width * currentScale;
+        const drawH = this.img.height * currentScale;
 
-        // Draw image with padding offset
-        const scaledWidth = this.img.width * this.scale;
-        const scaledHeight = this.img.height * this.scale;
-        ctx.drawImage(this.img, padding, padding, scaledWidth, scaledHeight);
+        // Draw base image
+        ctx.drawImage(this.img, originX, originY, drawW, drawH);
 
-        // Draw semi-transparent overlay over entire image (lighter for better visibility)
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.3)';
-        ctx.fillRect(padding, padding, scaledWidth, scaledHeight);
+        // Draw semi-transparent dark shade over the image
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+        ctx.fillRect(originX, originY, drawW, drawH);
 
-        // Clear the overlay inside the document area
         if (this.corners.length === 4) {
+            const s0 = this.imageToScreen(this.corners[0]);
+            const s1 = this.imageToScreen(this.corners[1]);
+            const s2 = this.imageToScreen(this.corners[2]);
+            const s3 = this.imageToScreen(this.corners[3]);
+
+            // Reveal unshaded document inside polygon
             ctx.save();
-            ctx.globalCompositeOperation = 'destination-out';
             ctx.beginPath();
-            ctx.moveTo(this.corners[0].x, this.corners[0].y);
-            ctx.lineTo(this.corners[1].x, this.corners[1].y);
-            ctx.lineTo(this.corners[2].x, this.corners[2].y);
-            ctx.lineTo(this.corners[3].x, this.corners[3].y);
+            ctx.moveTo(s0.x, s0.y);
+            ctx.lineTo(s1.x, s1.y);
+            ctx.lineTo(s2.x, s2.y);
+            ctx.lineTo(s3.x, s3.y);
             ctx.closePath();
-            ctx.fill();
+            ctx.clip();
+            ctx.drawImage(this.img, originX, originY, drawW, drawH);
             ctx.restore();
 
-            // Draw border around document
+            // Draw polygon boundary line
+            ctx.save();
             ctx.strokeStyle = '#4285F4';
             ctx.lineWidth = 3;
+            ctx.shadowColor = 'rgba(0, 0, 0, 0.5)';
+            ctx.shadowBlur = 4;
             ctx.beginPath();
-            ctx.moveTo(this.corners[0].x, this.corners[0].y);
-            ctx.lineTo(this.corners[1].x, this.corners[1].y);
-            ctx.lineTo(this.corners[2].x, this.corners[2].y);
-            ctx.lineTo(this.corners[3].x, this.corners[3].y);
+            ctx.moveTo(s0.x, s0.y);
+            ctx.lineTo(s1.x, s1.y);
+            ctx.lineTo(s2.x, s2.y);
+            ctx.lineTo(s3.x, s3.y);
             ctx.closePath();
             ctx.stroke();
+            ctx.restore();
 
-            // Draw smaller corner markers
-            this.corners.forEach((corner) => {
-                // Outer circle (white)
-                ctx.fillStyle = '#fff';
+            // Draw corner handles
+            const screenCorners = [s0, s1, s2, s3];
+            screenCorners.forEach((pt, index) => {
+                const isDragging = index === this.draggingIndex;
+                const outerRadius = isDragging ? 22 : 18;
+                const innerRadius = isDragging ? 17 : 14;
+
+                ctx.save();
+                // Outer ring drop shadow
+                ctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
+                ctx.shadowBlur = isDragging ? 10 : 6;
+                ctx.shadowOffsetY = 2;
+
+                // Outer white circle
+                ctx.fillStyle = '#ffffff';
                 ctx.beginPath();
-                ctx.arc(corner.x, corner.y, 12, 0, 2 * Math.PI);
+                ctx.arc(pt.x, pt.y, outerRadius, 0, 2 * Math.PI);
+                ctx.fill();
+                ctx.restore();
+
+                // Inner blue circle
+                ctx.fillStyle = isDragging ? '#1a73e8' : '#4285F4';
+                ctx.beginPath();
+                ctx.arc(pt.x, pt.y, innerRadius, 0, 2 * Math.PI);
                 ctx.fill();
 
-                // Inner circle (blue)
-                ctx.fillStyle = '#4285F4';
+                // Center white pin dot
+                ctx.fillStyle = '#ffffff';
                 ctx.beginPath();
-                ctx.arc(corner.x, corner.y, 10, 0, 2 * Math.PI);
+                ctx.arc(pt.x, pt.y, 3, 0, 2 * Math.PI);
                 ctx.fill();
+
+                if (isDragging) {
+                    // Micro-alignment crosshair when dragging
+                    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+                    ctx.lineWidth = 1.5;
+                    ctx.beginPath();
+                    ctx.moveTo(pt.x - 7, pt.y);
+                    ctx.lineTo(pt.x - 4, pt.y);
+                    ctx.moveTo(pt.x + 4, pt.y);
+                    ctx.lineTo(pt.x + 7, pt.y);
+                    ctx.moveTo(pt.x, pt.y - 7);
+                    ctx.lineTo(pt.x, pt.y - 4);
+                    ctx.moveTo(pt.x, pt.y + 4);
+                    ctx.lineTo(pt.x, pt.y + 7);
+                    ctx.stroke();
+                }
             });
         }
+
+        ctx.restore();
     }
 
     onTouchStart(event: TouchEvent) {
         event.preventDefault();
         event.stopPropagation();
 
-        const touch = event.touches[0];
-        const canvas = this.canvasRef.nativeElement;
-        const rect = canvas.getBoundingClientRect();
-        const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
-        const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
-        const x = (touch.clientX - rect.left) * scaleX;
-        const y = (touch.clientY - rect.top) * scaleY;
+        if (event.touches.length === 2) {
+            // Pinch-to-zoom start
+            this.isPinching = true;
+            this.isPanning = false;
+            this.draggingIndex = null;
+            this.startPinchDistance = Math.hypot(
+                event.touches[0].clientX - event.touches[1].clientX,
+                event.touches[0].clientY - event.touches[1].clientY
+            );
+            this.startPinchZoom = this.zoomLevel;
+            const rect = this.canvasRef.nativeElement.getBoundingClientRect();
+            this.pinchMidpoint = {
+                x: (event.touches[0].clientX + event.touches[1].clientX) / 2 - rect.left,
+                y: (event.touches[0].clientY + event.touches[1].clientY) / 2 - rect.top
+            };
+            return;
+        }
 
-        // Find if touching any corner (comfortable touch target)
-        for (let i = 0; i < this.corners.length; i++) {
-            const dx = x - this.corners[i].x;
-            const dy = y - this.corners[i].y;
-            const distance = Math.sqrt(dx * dx + dy * dy);
+        if (event.touches.length === 1) {
+            this.isPinching = false;
+            const touch = event.touches[0];
+            const rect = this.canvasRef.nativeElement.getBoundingClientRect();
+            const screenX = touch.clientX - rect.left;
+            const screenY = touch.clientY - rect.top;
 
-            if (distance < 35) {
-                this.draggingIndex = i;
-                break;
+            // Check double-tap
+            const now = Date.now();
+            if (now - this.lastTapTime < 300) {
+                this.handleDoubleTap(screenX, screenY);
+                this.lastTapTime = 0;
+                return;
+            }
+            this.lastTapTime = now;
+
+            // Check if touching any corner (generous 48px hit target)
+            const hitTargetRadius = 48;
+            let closestIndex = -1;
+            let minDistance = hitTargetRadius;
+
+            for (let i = 0; i < this.corners.length; i++) {
+                const screenPt = this.imageToScreen(this.corners[i]);
+                const dist = Math.hypot(screenX - screenPt.x, screenY - screenPt.y);
+                if (dist < minDistance) {
+                    minDistance = dist;
+                    closestIndex = i;
+                }
+            }
+
+            if (closestIndex !== -1) {
+                this.draggingIndex = closestIndex;
+                this.isPanning = false;
+                this.drawCanvas();
+            } else if (this.zoomLevel > 1.05) {
+                // If touching canvas background when zoomed in, initiate pan
+                this.isPanning = true;
+                this.lastTouchPos = { x: touch.clientX, y: touch.clientY };
             }
         }
     }
 
     onTouchMove(event: TouchEvent) {
-        if (this.draggingIndex !== null) {
-            event.preventDefault();
-            event.stopPropagation();
+        event.preventDefault();
+        event.stopPropagation();
 
+        if (event.touches.length === 2 && this.isPinching) {
+            const currentDist = Math.hypot(
+                event.touches[0].clientX - event.touches[1].clientX,
+                event.touches[0].clientY - event.touches[1].clientY
+            );
+            if (this.startPinchDistance > 0) {
+                const factor = currentDist / this.startPinchDistance;
+                const newZoom = Math.max(1.0, Math.min(5.0, this.startPinchZoom * factor));
+                this.applyZoom(newZoom, this.pinchMidpoint.x, this.pinchMidpoint.y);
+                this.drawCanvas();
+            }
+            return;
+        }
+
+        if (event.touches.length === 1) {
             const touch = event.touches[0];
-            const canvas = this.canvasRef.nativeElement;
-            const rect = canvas.getBoundingClientRect();
-            const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
-            const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
-            const x = Math.max(0, Math.min((touch.clientX - rect.left) * scaleX, canvas.width));
-            const y = Math.max(0, Math.min((touch.clientY - rect.top) * scaleY, canvas.height));
+            const rect = this.canvasRef.nativeElement.getBoundingClientRect();
+            const screenX = touch.clientX - rect.left;
+            const screenY = touch.clientY - rect.top;
 
-            this.corners[this.draggingIndex] = { x, y };
-            this.drawCanvas();
+            if (this.draggingIndex !== null) {
+                const imgPt = this.screenToImage({ x: screenX, y: screenY });
+                const imgW = this.img.naturalWidth || this.img.width;
+                const imgH = this.img.naturalHeight || this.img.height;
+
+                this.corners[this.draggingIndex] = {
+                    x: Math.max(0, Math.min(imgW, imgPt.x)),
+                    y: Math.max(0, Math.min(imgH, imgPt.y))
+                };
+                this.drawCanvas();
+            } else if (this.isPanning && this.lastTouchPos) {
+                const dx = touch.clientX - this.lastTouchPos.x;
+                const dy = touch.clientY - this.lastTouchPos.y;
+                this.lastTouchPos = { x: touch.clientX, y: touch.clientY };
+                this.panX += dx;
+                this.panY += dy;
+                this.clampPan();
+                this.drawCanvas();
+            }
         }
     }
 
-    onTouchEnd() {
-        this.draggingIndex = null;
+    onTouchEnd(event?: TouchEvent) {
+        if (!event || !event.touches || event.touches.length === 0) {
+            this.draggingIndex = null;
+            this.isPanning = false;
+            this.isPinching = false;
+            this.lastTouchPos = null;
+            this.drawCanvas();
+        } else if (event.touches.length === 1 && this.isPinching) {
+            this.isPinching = false;
+            this.lastTouchPos = { x: event.touches[0].clientX, y: event.touches[0].clientY };
+            this.isPanning = this.zoomLevel > 1.05;
+        }
     }
 
     onMouseDown(event: MouseEvent) {
         event.preventDefault();
         event.stopPropagation();
 
-        const canvas = this.canvasRef.nativeElement;
-        const rect = canvas.getBoundingClientRect();
-        const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
-        const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
-        const x = (event.clientX - rect.left) * scaleX;
-        const y = (event.clientY - rect.top) * scaleY;
+        const rect = this.canvasRef.nativeElement.getBoundingClientRect();
+        const screenX = event.clientX - rect.left;
+        const screenY = event.clientY - rect.top;
 
-        // Find if clicking any corner
+        const hitTargetRadius = 48;
+        let closestIndex = -1;
+        let minDistance = hitTargetRadius;
+
         for (let i = 0; i < this.corners.length; i++) {
-            const dx = x - this.corners[i].x;
-            const dy = y - this.corners[i].y;
-            const distance = Math.sqrt(dx * dx + dy * dy);
-
-            if (distance < 35) {
-                this.draggingIndex = i;
-                break;
+            const screenPt = this.imageToScreen(this.corners[i]);
+            const dist = Math.hypot(screenX - screenPt.x, screenY - screenPt.y);
+            if (dist < minDistance) {
+                minDistance = dist;
+                closestIndex = i;
             }
+        }
+
+        if (closestIndex !== -1) {
+            this.draggingIndex = closestIndex;
+            this.isPanning = false;
+            this.drawCanvas();
+        } else if (this.zoomLevel > 1.05) {
+            this.isPanning = true;
+            this.lastTouchPos = { x: event.clientX, y: event.clientY };
         }
     }
 
@@ -301,33 +512,105 @@ export class EdgeAdjustComponent implements OnInit, AfterViewInit, ViewWillEnter
         if (this.draggingIndex !== null) {
             event.preventDefault();
             event.stopPropagation();
+            const rect = this.canvasRef.nativeElement.getBoundingClientRect();
+            const screenX = event.clientX - rect.left;
+            const screenY = event.clientY - rect.top;
 
-            const canvas = this.canvasRef.nativeElement;
-            const rect = canvas.getBoundingClientRect();
-            const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
-            const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
-            const x = Math.max(0, Math.min((event.clientX - rect.left) * scaleX, canvas.width));
-            const y = Math.max(0, Math.min((event.clientY - rect.top) * scaleY, canvas.height));
+            const imgPt = this.screenToImage({ x: screenX, y: screenY });
+            const imgW = this.img.naturalWidth || this.img.width;
+            const imgH = this.img.naturalHeight || this.img.height;
 
-            this.corners[this.draggingIndex] = { x, y };
+            this.corners[this.draggingIndex] = {
+                x: Math.max(0, Math.min(imgW, imgPt.x)),
+                y: Math.max(0, Math.min(imgH, imgPt.y))
+            };
+            this.drawCanvas();
+        } else if (this.isPanning && this.lastTouchPos) {
+            event.preventDefault();
+            event.stopPropagation();
+            const dx = event.clientX - this.lastTouchPos.x;
+            const dy = event.clientY - this.lastTouchPos.y;
+            this.lastTouchPos = { x: event.clientX, y: event.clientY };
+            this.panX += dx;
+            this.panY += dy;
+            this.clampPan();
             this.drawCanvas();
         }
     }
 
     onMouseUp() {
         this.draggingIndex = null;
+        this.isPanning = false;
+        this.lastTouchPos = null;
+        this.drawCanvas();
+    }
+
+    onWheel(event: WheelEvent) {
+        event.preventDefault();
+        event.stopPropagation();
+
+        const rect = this.canvasRef.nativeElement.getBoundingClientRect();
+        const pointerX = event.clientX - rect.left;
+        const pointerY = event.clientY - rect.top;
+
+        const zoomDelta = event.deltaY < 0 ? 1.15 : 0.85;
+        const targetZoom = Math.max(1.0, Math.min(5.0, this.zoomLevel * zoomDelta));
+        this.applyZoom(targetZoom, pointerX, pointerY);
+        this.drawCanvas();
+    }
+
+    onDoubleClick(event: MouseEvent) {
+        const rect = this.canvasRef.nativeElement.getBoundingClientRect();
+        const screenX = event.clientX - rect.left;
+        const screenY = event.clientY - rect.top;
+        this.handleDoubleTap(screenX, screenY);
+    }
+
+    private applyZoom(newZoom: number, focusScreenX: number, focusScreenY: number) {
+        if (Math.abs(newZoom - this.zoomLevel) < 0.001) return;
+
+        const imgPt = this.screenToImage({ x: focusScreenX, y: focusScreenY });
+        this.zoomLevel = newZoom;
+
+        if (this.zoomLevel <= 1.001) {
+            this.zoomLevel = 1.0;
+            this.panX = 0;
+            this.panY = 0;
+            return;
+        }
+
+        const currentScale = this.baseScale * this.zoomLevel;
+        this.panX = focusScreenX - ((this.containerWidth - this.img.width * currentScale) / 2 + imgPt.x * currentScale);
+        this.panY = focusScreenY - ((this.containerHeight - this.img.height * currentScale) / 2 + imgPt.y * currentScale);
+
+        this.clampPan();
+    }
+
+    private handleDoubleTap(screenX: number, screenY: number) {
+        if (this.zoomLevel > 1.2) {
+            this.zoomLevel = 1.0;
+            this.panX = 0;
+            this.panY = 0;
+        } else {
+            this.applyZoom(2.5, screenX, screenY);
+        }
+        this.drawCanvas();
+    }
+
+    public resetZoom() {
+        this.zoomLevel = 1.0;
+        this.panX = 0;
+        this.panY = 0;
+        this.drawCanvas();
     }
 
     private getOriginalCorners(): Array<{ x: number; y: number }> {
-        const cornerMarkerRadius = 20;
-        const padding = cornerMarkerRadius;
-
         const imgWidth = this.img?.naturalWidth || this.img?.width || 1;
         const imgHeight = this.img?.naturalHeight || this.img?.height || 1;
 
         return this.corners.map(c => ({
-            x: Math.max(0, Math.min(imgWidth, (c.x - padding) / this.scale)),
-            y: Math.max(0, Math.min(imgHeight, (c.y - padding) / this.scale))
+            x: Math.round(Math.max(0, Math.min(imgWidth, c.x))),
+            y: Math.round(Math.max(0, Math.min(imgHeight, c.y)))
         }));
     }
 
@@ -416,14 +699,12 @@ export class EdgeAdjustComponent implements OnInit, AfterViewInit, ViewWillEnter
     }
 
     async cancel() {
-        // If editing a page from editor or returning to editor
         if (this.pageIndex !== undefined || this.returnToEditor) {
             this.docService.clearEdgeDetectionState();
             this.router.navigate(['/editor'], { replaceUrl: true });
             return;
         }
 
-        // If user already captured previous pages in this scanning session
         if (this.sessionPages.length > 0) {
             const alert = await this.alertCtrl.create({
                 header: 'Finish Scanning?',
@@ -459,7 +740,6 @@ export class EdgeAdjustComponent implements OnInit, AfterViewInit, ViewWillEnter
             return;
         }
 
-        // No pages captured yet, just return home
         this.docService.clearEdgeDetectionState();
         this.router.navigate(['/home'], { replaceUrl: true });
     }
@@ -479,58 +759,69 @@ export class EdgeAdjustComponent implements OnInit, AfterViewInit, ViewWillEnter
         try {
             croppedImage = await this.docService.cropAndTransform(this.imageData, originalCorners);
         } catch (e) {
-            console.error('Error straightening document:', e);
+            console.error('Error cropping image:', e);
+            croppedImage = this.imageData;
         } finally {
             await loading.dismiss();
             this.processing = false;
         }
 
-        const finalPage = croppedImage || this.imageData;
-        this.docService.clearEdgeDetectionState();
+        const finalImage = croppedImage || this.imageData;
 
-        // Case 1: Editing a specific page from active document
         if (this.pageIndex !== undefined) {
             const activeDoc = this.docService.getActiveDocument();
             if (activeDoc) {
-                if (!activeDoc.images || activeDoc.images.length === 0) {
-                    activeDoc.images = [activeDoc.image || finalPage];
+                const currentImages = (activeDoc.images && activeDoc.images.length > 0)
+                    ? [...activeDoc.images]
+                    : (activeDoc.image ? [activeDoc.image] : []);
+
+                if (this.pageIndex >= 0 && this.pageIndex < currentImages.length) {
+                    currentImages[this.pageIndex] = finalImage;
                 }
-                const updatedImages = [...activeDoc.images];
-                if (updatedImages.length > this.pageIndex) {
-                    updatedImages[this.pageIndex] = finalPage;
-                }
-                activeDoc.images = updatedImages;
-                if (this.pageIndex === 0) {
-                    activeDoc.image = finalPage;
-                }
-                activeDoc.currentPage = this.pageIndex;
-                this.docService.setActiveDocument(activeDoc);
+                this.docService.setActiveDocument({
+                    ...activeDoc,
+                    images: currentImages,
+                    image: currentImages[0],
+                    currentPage: this.pageIndex
+                });
             }
+            this.docService.clearEdgeDetectionState();
             this.router.navigate(['/editor'], { replaceUrl: true });
             return;
         }
 
-        // Case 2: Added a page from the editor
         if (this.returnToEditor) {
             const activeDoc = this.docService.getActiveDocument();
             if (activeDoc) {
-                if (!activeDoc.images) {
-                    activeDoc.images = [activeDoc.image];
-                }
-                activeDoc.images.push(finalPage);
-                activeDoc.currentPage = activeDoc.images.length - 1;
-                this.docService.setActiveDocument(activeDoc);
+                const updatedImages = activeDoc.images ? [...activeDoc.images, finalImage] : [finalImage];
+                this.docService.setActiveDocument({
+                    ...activeDoc,
+                    images: updatedImages,
+                    image: updatedImages[0],
+                    currentPage: updatedImages.length - 1
+                });
             }
+            this.docService.clearEdgeDetectionState();
             this.router.navigate(['/editor'], { replaceUrl: true });
             return;
         }
 
-        // Case 3: Camera scanning session (single or multi-page)
-        this.sessionPages.push(finalPage);
+        if (this.isMultiScan || this.sessionPages.length > 0) {
+            this.sessionPages.push(finalImage);
+            this.docService.clearEdgeDetectionState();
+            this.docService.setActiveDocument({
+                images: this.sessionPages,
+                image: this.sessionPages[0],
+                originalName: this.originalName
+            });
+            this.router.navigate(['/editor'], { replaceUrl: true });
+            return;
+        }
 
+        this.docService.clearEdgeDetectionState();
         this.docService.setActiveDocument({
-            images: this.sessionPages,
-            image: this.sessionPages[0],
+            images: [finalImage],
+            image: finalImage,
             originalName: this.originalName
         });
         this.router.navigate(['/editor'], { replaceUrl: true });

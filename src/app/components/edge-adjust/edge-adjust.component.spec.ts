@@ -98,7 +98,8 @@ describe('EdgeAdjustComponent - Multi-page scanning & cropping', () => {
         docService.setActiveDocument({
             images: [samplePng, samplePng, samplePng],
             image: samplePng,
-            originalName: 'ActiveDoc'
+            originalName: 'ActiveDoc',
+            pageFilters: ['original', 'adaptive-threshold', 'grayscale']
         });
 
         docService.setEdgeDetectionState({
@@ -116,8 +117,69 @@ describe('EdgeAdjustComponent - Multi-page scanning & cropping', () => {
         await component.confirm();
 
         const activeDoc = docService.getActiveDocument();
+        expect(activeDoc?.images?.[0]).toBe(samplePng);
         expect(activeDoc?.images?.[1]).toBe(croppedResult);
+        expect(activeDoc?.images?.[2]).toBe(samplePng);
+        expect(activeDoc?.currentPage).toBe(1);
+        expect(activeDoc?.pageFilters).toEqual(['original', 'adaptive-threshold', 'grayscale']);
         expect(router.navigate).toHaveBeenCalledWith(['/editor'], { replaceUrl: true });
+    });
+
+    it('should crop first image and update top-level image without affecting other images', async () => {
+        docService.setActiveDocument({
+            images: ['first.png', 'second.png', 'third.png'],
+            image: 'first.png',
+            originalName: 'ActiveDoc'
+        });
+
+        docService.setEdgeDetectionState({
+            imageData: 'first.png',
+            pageIndex: 0
+        });
+
+        fixture = TestBed.createComponent(EdgeAdjustComponent);
+        component = fixture.componentInstance;
+        fixture.detectChanges();
+
+        const croppedResult = 'data:image/png;base64,croppedFirst';
+        spyOn(docService, 'cropAndTransform').and.returnValue(Promise.resolve(croppedResult));
+
+        await component.confirm();
+
+        const activeDoc = docService.getActiveDocument();
+        expect(activeDoc?.images?.[0]).toBe(croppedResult);
+        expect(activeDoc?.image).toBe(croppedResult);
+        expect(activeDoc?.images?.[1]).toBe('second.png');
+        expect(activeDoc?.images?.[2]).toBe('third.png');
+        expect(activeDoc?.currentPage).toBe(0);
+    });
+
+    it('should crop last image without affecting preceding images', async () => {
+        docService.setActiveDocument({
+            images: ['first.png', 'second.png', 'third.png'],
+            image: 'first.png',
+            originalName: 'ActiveDoc'
+        });
+
+        docService.setEdgeDetectionState({
+            imageData: 'third.png',
+            pageIndex: 2
+        });
+
+        fixture = TestBed.createComponent(EdgeAdjustComponent);
+        component = fixture.componentInstance;
+        fixture.detectChanges();
+
+        const croppedResult = 'data:image/png;base64,croppedLast';
+        spyOn(docService, 'cropAndTransform').and.returnValue(Promise.resolve(croppedResult));
+
+        await component.confirm();
+
+        const activeDoc = docService.getActiveDocument();
+        expect(activeDoc?.images?.[0]).toBe('first.png');
+        expect(activeDoc?.images?.[1]).toBe('second.png');
+        expect(activeDoc?.images?.[2]).toBe(croppedResult);
+        expect(activeDoc?.currentPage).toBe(2);
     });
 
     it('should discard crop changes and navigate to editor when cancel is called with pageIndex', async () => {

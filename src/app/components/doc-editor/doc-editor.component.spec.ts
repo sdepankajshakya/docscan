@@ -209,6 +209,101 @@ describe('DocEditorComponent - Multi-page', () => {
         expect(component.allPreviewData).toEqual(initialPreviews);
     });
 
+    it('should correctly handle multi-image cropping for first, middle, and last images', async () => {
+        const croppedPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+        const croppedPng2 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==';
+        const croppedPng3 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkuM/wHwAE/wH+LcfXigAAAABJRU5ErkJggg==';
+
+        await component.ionViewWillEnter();
+
+        // 1. Crop middle image (index 1)
+        docService.setActiveDocument({
+            images: [samplePng, croppedPng2, samplePng],
+            image: samplePng,
+            originalName: 'MultiDoc',
+            currentPage: 1
+        });
+        await component.ionViewWillEnter();
+
+        expect(component.currentPage).toBe(1);
+        expect((component as any).allFullResData[0]).toBe(samplePng);
+        expect((component as any).allFullResData[1]).toBe(croppedPng2);
+        expect((component as any).allFullResData[2]).toBe(samplePng);
+
+        // 2. Crop first image (index 0)
+        docService.setActiveDocument({
+            images: [croppedPng, croppedPng2, samplePng],
+            image: croppedPng,
+            originalName: 'MultiDoc',
+            currentPage: 0
+        });
+        await component.ionViewWillEnter();
+
+        expect(component.currentPage).toBe(0);
+        expect((component as any).allFullResData[0]).toBe(croppedPng);
+        expect((component as any).allFullResData[1]).toBe(croppedPng2);
+        expect((component as any).allFullResData[2]).toBe(samplePng);
+
+        // 3. Crop last image (index 2)
+        docService.setActiveDocument({
+            images: [croppedPng, croppedPng2, croppedPng3],
+            image: croppedPng,
+            originalName: 'MultiDoc',
+            currentPage: 2
+        });
+        await component.ionViewWillEnter();
+
+        expect(component.currentPage).toBe(2);
+        expect((component as any).allFullResData[0]).toBe(croppedPng);
+        expect((component as any).allFullResData[1]).toBe(croppedPng2);
+        expect((component as any).allFullResData[2]).toBe(croppedPng3);
+    });
+
+    it('should preserve B&W filter selection and invalidate cache on crop', async () => {
+        await component.ionViewWillEnter();
+
+        // Set B&W filter
+        component.selectFilter('adaptive-threshold');
+        expect(component.activeFilter).toBe('adaptive-threshold');
+        expect(component.pageFilters[0]).toBe('adaptive-threshold');
+
+        // Prime cache with old uncropped filter data
+        const oldFilterData = new ImageData(10, 10);
+        (component as any).filterCache.set('0_adaptive-threshold', oldFilterData);
+        expect((component as any).filterCache.has('0_adaptive-threshold')).toBeTrue();
+
+        // Crop page 0
+        const croppedBwPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+        docService.setActiveDocument({
+            images: [croppedBwPng, samplePng, samplePng],
+            image: croppedBwPng,
+            originalName: 'TestDoc',
+            pageFilters: ['adaptive-threshold', 'adaptive-threshold', 'adaptive-threshold'],
+            currentPage: 0
+        });
+
+        await component.ionViewWillEnter();
+
+        // Filter should remain B&W
+        expect(component.activeFilter).toBe('adaptive-threshold');
+        // Old cache should have been invalidated for page 0
+        expect((component as any).allFullResData[0]).toBe(croppedBwPng);
+    });
+
+    it('should switch between images and correctly set edgeDetectionState on crop', async () => {
+        await component.ionViewWillEnter();
+
+        // Navigate to page 2 (last page in 3-page doc)
+        await component.selectPage(2);
+        expect(component.currentPage).toBe(2);
+
+        await component.cropCurrentPage();
+
+        const state = docService.getEdgeDetectionState();
+        expect(state).toBeTruthy();
+        expect(state?.pageIndex).toBe(2);
+    });
+
     it('should support large documents with sliding window thumbnails and close session on cancel', async () => {
         spyOn(docService, 'closePdfSession').and.returnValue(Promise.resolve());
         spyOn(docService, 'createThumbnail').and.returnValue(Promise.resolve('thumb_data'));
@@ -249,6 +344,39 @@ describe('DocEditorComponent - Multi-page', () => {
         expect(component.allPreviewData[5]).toBe('');
         // Current page and nearby pages should remain loaded
         expect(component.allPreviewData[40]).toBe('cached_thumb');
+    });
+
+    it('should avoid unnecessary reprocessing when the active filter is clicked again', () => {
+        component.currentPage = 0;
+        (component as any).currentRenderedFilter = 'adaptive-threshold';
+        (component as any).currentRenderedPage = 0;
+        const spy = spyOn(docService, 'applyFilterOffThread');
+
+        component.selectFilter('adaptive-threshold');
+
+        expect(spy).not.toHaveBeenCalled();
+    });
+
+    it('should retrieve cached filter results on revisit without reprocessing', () => {
+        component.currentPage = 0;
+        (component as any).currentRenderedFilter = 'original';
+        (component as any).currentRenderedPage = 0;
+        const mockImgData = new ImageData(10, 10);
+        (component as any).originalImageData = mockImgData;
+        (component as any).filterCache.set('0_adaptive-threshold', mockImgData);
+        const spy = spyOn(docService, 'applyFilterOffThread');
+
+        component.selectFilter('adaptive-threshold');
+
+        expect(spy).not.toHaveBeenCalled();
+        expect((component as any).currentRenderedFilter).toBe('adaptive-threshold');
+    });
+
+    it('should map filter types to human-readable names for visual feedback', () => {
+        expect(component.getFilterDisplayName('adaptive-threshold')).toBe('B&W');
+        expect(component.getFilterDisplayName('grayscale')).toBe('Gray');
+        expect(component.getFilterDisplayName('high-contrast')).toBe('Contrast');
+        expect(component.getFilterDisplayName('print-bw')).toBe('Print B&W');
     });
 });
 

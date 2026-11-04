@@ -22,7 +22,13 @@ import {
 } from 'ionicons/icons';
 import { DocumentProcessingService, FilterType, ScannedDocument, releaseCanvas } from '../../services/doc-processing.service';
 import { DeviceCapabilityService } from '../../services/device-capability.service';
+import { BoundedMemoryCache } from '../../services/bounded-cache';
 import { Filesystem, Directory } from '@capacitor/filesystem';
+
+export interface FilterOptionItem {
+    type: FilterType;
+    label: string;
+}
 
 @Component({
     selector: 'app-doc-editor',
@@ -63,6 +69,120 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
     private originalName?: string;
     private originalDoc?: ScannedDocument;
     private routerSub?: Subscription;
+
+    // Filter processing state & LRU memory cache
+    public isApplyingFilter = false;
+    private filterSequence = 0;
+    private currentRenderedFilter?: FilterType;
+    private currentRenderedPage?: number;
+    private filterCache = new BoundedMemoryCache<string, ImageData>({ maxEntries: 6 });
+
+    private getFilterCacheKey(pageIndex: number, filter: FilterType): string {
+        return `${pageIndex}_${filter}`;
+    }
+
+    public getFilterDisplayName(filter: FilterType): string {
+        switch (filter) {
+            case 'grayscale': return 'Gray';
+            case 'adaptive-threshold': return 'B&W';
+            case 'high-contrast': return 'Contrast';
+            case 'brightness': return 'Bright';
+            case 'vibrant': return 'Vibrant';
+            case 'sepia': return 'Sepia';
+            case 'print-bw': return 'Print B&W';
+            case 'invert': return 'Invert';
+            default: return 'Filter';
+        }
+    }
+
+    public readonly availableFilters: FilterOptionItem[] = [
+        { type: 'original', label: 'Original' },
+        { type: 'grayscale', label: 'Gray' },
+        { type: 'adaptive-threshold', label: 'B&W' },
+        { type: 'high-contrast', label: 'Contrast' },
+        { type: 'brightness', label: 'Bright' },
+        { type: 'vibrant', label: 'Vibrant' },
+        { type: 'sepia', label: 'Sepia' },
+        { type: 'print-bw', label: 'Print B&W' },
+        { type: 'invert', label: 'Invert' }
+    ];
+
+    public filterPreviewUrls: { [key in FilterType]?: string } = {};
+    private filterPreviewCache = new Map<string, string>();
+
+    public getFilterPreviewUrl(filter: FilterType): string {
+        return this.filterPreviewUrls[filter] || this.allPreviewData[this.currentPage] || this.placeholderPixel;
+    }
+
+    public updateFilterPreviews(): void {
+        if (!this.canvasRef?.nativeElement) return;
+        const cacheKeyPrefix = `${this.currentPage}_`;
+
+        let allCached = true;
+        for (const f of this.availableFilters) {
+            const cached = this.filterPreviewCache.get(cacheKeyPrefix + f.type);
+            if (cached) {
+                this.filterPreviewUrls[f.type] = cached;
+            } else {
+                allCached = false;
+            }
+        }
+        if (allCached) {
+            this.cdr.detectChanges();
+            return;
+        }
+
+        try {
+            const sourceCanvas = this.canvasRef.nativeElement;
+            if (!sourceCanvas.width || !sourceCanvas.height) return;
+
+            const thumbW = 48;
+            const thumbH = 60;
+            const tempCanvas = document.createElement('canvas');
+            tempCanvas.width = thumbW;
+            tempCanvas.height = thumbH;
+            const tempCtx = tempCanvas.getContext('2d', { willReadFrequently: true });
+            if (!tempCtx) {
+                releaseCanvas(tempCanvas);
+                return;
+            }
+
+            // Downsample main canvas to 48x60 in-memory
+            tempCtx.drawImage(sourceCanvas, 0, 0, thumbW, thumbH);
+            const baseTinyData = tempCtx.getImageData(0, 0, thumbW, thumbH);
+
+            for (const f of this.availableFilters) {
+                const cached = this.filterPreviewCache.get(cacheKeyPrefix + f.type);
+                if (cached) {
+                    this.filterPreviewUrls[f.type] = cached;
+                    continue;
+                }
+
+                if (f.type === 'original') {
+                    const originalUrl = tempCanvas.toDataURL('image/jpeg', 0.65);
+                    this.filterPreviewUrls[f.type] = originalUrl;
+                    this.filterPreviewCache.set(cacheKeyPrefix + f.type, originalUrl);
+                    continue;
+                }
+
+                const workingData = new ImageData(
+                    new Uint8ClampedArray(baseTinyData.data),
+                    thumbW,
+                    thumbH
+                );
+                this.docService.applyFilterToBuffer(workingData.data, thumbW, thumbH, f.type);
+                tempCtx.putImageData(workingData, 0, 0);
+                const previewUrl = tempCanvas.toDataURL('image/jpeg', 0.65);
+                this.filterPreviewUrls[f.type] = previewUrl;
+                this.filterPreviewCache.set(cacheKeyPrefix + f.type, previewUrl);
+            }
+
+            releaseCanvas(tempCanvas);
+            this.cdr.detectChanges();
+        } catch (err) {
+            console.warn('Could not generate filter previews:', err);
+        }
+    }
 
     private docService = inject(DocumentProcessingService);
     public deviceCapabilityService = inject(DeviceCapabilityService);
@@ -118,6 +238,11 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
             releaseCanvas(this.canvasRef.nativeElement);
         }
         this.originalImageData = undefined;
+        this.filterCache.clear();
+        this.filterPreviewCache.clear();
+        this.filterPreviewUrls = {};
+        this.currentRenderedFilter = undefined;
+        this.currentRenderedPage = undefined;
         this.docService.closePdfSession();
     }
 
@@ -272,7 +397,7 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
             ? [...activeDoc.images]
             : (activeDoc.image ? [activeDoc.image] : []);
 
-        this.allFullResData = rawImages;
+        this.allFullResData = [...rawImages];
         this.totalPages = rawImages.length;
 
         if (activeDoc.pageFilters && activeDoc.pageFilters.length === this.totalPages) {
@@ -308,7 +433,7 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
         }
 
         // Check if full-res images or count changed
-        let hasChanges = forceFull || (rawImages.length !== this.allFullResData.length) || (this.allPreviewData.length !== rawImages.length) || (rawImages.length <= 25 && this.allPreviewData.some(p => !p));
+        let hasChanges = forceFull || (this.currentRenderedPage === undefined) || (rawImages.length !== this.allFullResData.length) || (this.allPreviewData.length !== rawImages.length) || (rawImages.length <= 25 && this.allPreviewData.some(p => !p));
         if (!hasChanges) {
             for (let i = 0; i < rawImages.length; i++) {
                 if (rawImages[i] !== this.allFullResData[i]) {
@@ -328,6 +453,19 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
             }
             return;
         }
+
+        // Invalidate filter cache and preview cache for changed pages
+        for (let i = 0; i < rawImages.length; i++) {
+            if (i >= this.allFullResData.length || rawImages[i] !== this.allFullResData[i]) {
+                for (const f of this.availableFilters) {
+                    this.filterCache.delete(this.getFilterCacheKey(i, f.type));
+                    this.filterPreviewCache.delete(`${i}_${f.type}`);
+                }
+            }
+        }
+        this.filterPreviewUrls = {};
+        this.currentRenderedFilter = undefined;
+        this.currentRenderedPage = undefined;
 
         // Sync page filters
         if (activeDoc.pageFilters && activeDoc.pageFilters.length === rawImages.length) {
@@ -350,28 +488,45 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
         this.totalPages = rawImages.length;
         this.activeFilter = this.pageFilters[this.currentPage] || 'original';
 
-        // Update previews: only generate thumbnail for pages that are new or modified
-        const updatedPreviews: string[] = [];
-
-        this.loading = true;
-        this.loadingMessage = forceFull ? 'Generating previews...' : 'Updating preview...';
-
-        for (let i = 0; i < rawImages.length; i++) {
-            if (!forceFull && i < this.allPreviewData.length && i < this.allFullResData.length && rawImages[i] === this.allFullResData[i] && this.allPreviewData[i]) {
-                // Image untouched, preserve existing preview
-                updatedPreviews.push(this.allPreviewData[i]);
-            } else {
-                // New or modified (e.g. cropped) page: generate fresh lightweight thumbnail
-                const thumb = await this.docService.createThumbnail(rawImages[i], 200, 0.70);
-                updatedPreviews.push(thumb);
-                if (i % 3 === 0) {
-                    await new Promise(r => setTimeout(r, 0));
+        // Update previews: for large documents (>25 pages), generate only the active window
+        // and schedule the rest in the background to avoid freezing the UI for 15-20s.
+        if (this.totalPages > 25) {
+            for (let i = 0; i < rawImages.length; i++) {
+                if (i >= this.allFullResData.length || rawImages[i] !== this.allFullResData[i]) {
+                    if (i < this.allPreviewData.length) {
+                        this.allPreviewData[i] = '';
+                    }
                 }
             }
-        }
+            this.allFullResData = [...rawImages];
+            if (this.allPreviewData.length !== this.totalPages) {
+                const oldPreviews = [...this.allPreviewData];
+                this.allPreviewData = new Array(this.totalPages).fill('');
+                for (let i = 0; i < Math.min(oldPreviews.length, this.totalPages); i++) {
+                    this.allPreviewData[i] = oldPreviews[i];
+                }
+            }
+            await this.ensureThumbnailsForWindow(this.currentPage);
+            this.scheduleBackgroundThumbnails();
+        } else {
+            const updatedPreviews: string[] = [];
+            for (let i = 0; i < rawImages.length; i++) {
+                if (!forceFull && i < this.allPreviewData.length && i < this.allFullResData.length && rawImages[i] === this.allFullResData[i] && this.allPreviewData[i]) {
+                    // Image untouched, preserve existing preview
+                    updatedPreviews.push(this.allPreviewData[i]);
+                } else {
+                    // New or modified (e.g. cropped) page: generate fresh lightweight thumbnail
+                    const thumb = await this.docService.createThumbnail(rawImages[i], 200, 0.70);
+                    updatedPreviews.push(thumb);
+                    if (i % 3 === 0) {
+                        await new Promise(r => setTimeout(r, 0));
+                    }
+                }
+            }
 
-        this.allFullResData = rawImages;
-        this.allPreviewData = updatedPreviews;
+            this.allFullResData = [...rawImages];
+            this.allPreviewData = updatedPreviews;
+        }
 
         if (this.canvasRef) {
             await this.loadCurrentPage();
@@ -400,17 +555,59 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
             maxResolution
         );
         this.originalImageData = result.original;
+        this.updateFilterPreviews();
 
         // Sync active filter with current page's filter
-        this.activeFilter = this.pageFilters[this.currentPage] || 'original';
+        const targetFilter = this.pageFilters[this.currentPage] || 'original';
+        this.activeFilter = targetFilter;
 
-        // Apply current page's filter
-        if (this.activeFilter !== 'original') {
-            this.docService.applyFilter(
-                this.canvasRef.nativeElement,
-                this.activeFilter,
-                this.originalImageData
-            );
+        if (targetFilter === 'original') {
+            this.currentRenderedFilter = 'original';
+            this.currentRenderedPage = this.currentPage;
+            this.isApplyingFilter = false;
+            this.cdr.detectChanges();
+            return;
+        }
+
+        // Fast path: check LRU cache for already processed filter on this page
+        const cached = this.filterCache.get(this.getFilterCacheKey(this.currentPage, targetFilter));
+        if (cached) {
+            const ctx = this.canvasRef.nativeElement.getContext('2d', { willReadFrequently: true });
+            if (ctx) {
+                ctx.putImageData(cached, 0, 0);
+                this.currentRenderedFilter = targetFilter;
+                this.currentRenderedPage = this.currentPage;
+                this.isApplyingFilter = false;
+                this.cdr.detectChanges();
+                return;
+            }
+        }
+
+        // Off-thread processing with non-blocking visual feedback
+        this.isApplyingFilter = true;
+        this.cdr.detectChanges();
+
+        const seq = ++this.filterSequence;
+        const pageIdx = this.currentPage;
+
+        try {
+            const filtered = await this.docService.applyFilterOffThread(this.originalImageData, targetFilter);
+            if (seq === this.filterSequence && this.canvasRef) {
+                const ctx = this.canvasRef.nativeElement.getContext('2d', { willReadFrequently: true });
+                if (ctx) {
+                    ctx.putImageData(filtered, 0, 0);
+                    this.currentRenderedFilter = targetFilter;
+                    this.currentRenderedPage = pageIdx;
+                }
+                this.filterCache.set(this.getFilterCacheKey(pageIdx, targetFilter), filtered);
+            }
+        } catch (err) {
+            console.error('Error applying filter off-thread on page load:', err);
+        } finally {
+            if (seq === this.filterSequence) {
+                this.isApplyingFilter = false;
+                this.cdr.detectChanges();
+            }
         }
     }
 
@@ -455,15 +652,67 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
         this.pageFilters = new Array(this.totalPages).fill(filter);
         this.syncActiveDocument();
 
+        // 1. Avoid unnecessary reprocessing if current page already has this filter rendered
+        if (this.currentRenderedFilter === filter && this.currentRenderedPage === this.currentPage) {
+            return;
+        }
+
         if (!this.canvasRef || !this.originalImageData) return;
 
-        requestAnimationFrame(() => {
-            this.docService.applyFilter(
-                this.canvasRef.nativeElement,
-                filter,
-                this.originalImageData!
-            );
-        });
+        // 2. Original filter: restore original image data immediately in 0ms
+        if (filter === 'original') {
+            const ctx = this.canvasRef.nativeElement.getContext('2d', { willReadFrequently: true });
+            if (ctx) {
+                ctx.putImageData(this.originalImageData, 0, 0);
+                this.currentRenderedFilter = 'original';
+                this.currentRenderedPage = this.currentPage;
+                this.isApplyingFilter = false;
+                this.cdr.detectChanges();
+            }
+            return;
+        }
+
+        // 3. Fast path: check LRU cache for instant 0ms retrieval
+        const cached = this.filterCache.get(this.getFilterCacheKey(this.currentPage, filter));
+        if (cached) {
+            const ctx = this.canvasRef.nativeElement.getContext('2d', { willReadFrequently: true });
+            if (ctx) {
+                ctx.putImageData(cached, 0, 0);
+                this.currentRenderedFilter = filter;
+                this.currentRenderedPage = this.currentPage;
+                this.isApplyingFilter = false;
+                this.cdr.detectChanges();
+            }
+            return;
+        }
+
+        // 4. Show immediate visual feedback
+        this.isApplyingFilter = true;
+        this.cdr.detectChanges();
+
+        const seq = ++this.filterSequence;
+        const pageIdx = this.currentPage;
+
+        this.docService.applyFilterOffThread(this.originalImageData, filter)
+            .then(filtered => {
+                if (seq !== this.filterSequence || !this.canvasRef) return;
+                const ctx = this.canvasRef.nativeElement.getContext('2d', { willReadFrequently: true });
+                if (ctx) {
+                    ctx.putImageData(filtered, 0, 0);
+                    this.currentRenderedFilter = filter;
+                    this.currentRenderedPage = pageIdx;
+                }
+                this.filterCache.set(this.getFilterCacheKey(pageIdx, filter), filtered);
+            })
+            .catch(err => {
+                console.error('Error applying filter off-thread:', err);
+            })
+            .finally(() => {
+                if (seq === this.filterSequence) {
+                    this.isApplyingFilter = false;
+                    this.cdr.detectChanges();
+                }
+            });
     }
 
     public applyFilterToAll() {
@@ -496,6 +745,11 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
         }
 
         this.activeFilter = this.pageFilters[this.currentPage] || 'original';
+        this.filterCache.clear();
+        this.filterPreviewCache.clear();
+        this.filterPreviewUrls = {};
+        this.currentRenderedFilter = undefined;
+        this.currentRenderedPage = undefined;
         this.syncActiveDocument();
         this.loadCurrentPage();
         this.cdr.detectChanges();
@@ -623,6 +877,11 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
                         this.allFullResData.splice(this.currentPage, 1);
                         this.allPreviewData.splice(this.currentPage, 1);
                         this.pageFilters.splice(this.currentPage, 1);
+                        this.filterCache.clear();
+                        this.filterPreviewCache.clear();
+                        this.filterPreviewUrls = {};
+                        this.currentRenderedFilter = undefined;
+                        this.currentRenderedPage = undefined;
 
                         this.totalPages = this.allFullResData.length;
                         if (this.currentPage >= this.totalPages) {
@@ -641,6 +900,11 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
     public async cropCurrentPage() {
         if (!this.allFullResData[this.currentPage]) return;
 
+        this.filterCache.clear();
+        this.filterPreviewCache.clear();
+        this.filterPreviewUrls = {};
+        this.currentRenderedFilter = undefined;
+        this.currentRenderedPage = undefined;
         this.syncActiveDocument();
 
         const loading = await this.loadingCtrlCreate('Detecting document edges...');
@@ -778,11 +1042,11 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
 
     private syncActiveDocument() {
         this.docService.setActiveDocument({
-            images: this.allFullResData,
+            images: [...this.allFullResData],
             image: this.allFullResData[0],
             originalName: this.originalName,
             originalDoc: this.originalDoc,
-            pageFilters: this.pageFilters,
+            pageFilters: [...this.pageFilters],
             currentPage: this.currentPage
         });
     }
