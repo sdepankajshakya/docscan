@@ -1,6 +1,24 @@
 <ion-tabs>
   <ion-tab tab="home">
     <div class="ion-page">
+      @if (exportLoading) {
+        <div class="export-overlay">
+          <div class="export-card">
+            <ion-spinner name="crescent" color="primary"></ion-spinner>
+            <div class="export-text-group">
+              <span class="export-title">Exporting Images</span>
+              <span class="export-message">{{ exportProgressMessage }}</span>
+            </div>
+            <div class="export-progress-bar-container">
+              <div class="export-progress-bar" [style.width.%]="exportProgressPercent"></div>
+            </div>
+            <ion-button fill="outline" color="medium" size="small" class="export-cancel-btn" (click)="cancelExport()">
+              Cancel
+            </ion-button>
+          </div>
+        </div>
+      }
+
       <ion-header class="ion-no-border">
         <ion-toolbar color="primary">
           <ion-title>
@@ -25,11 +43,47 @@
               <ion-icon name="close-circle" (click)="searchQuery = ''" class="clear-icon"></ion-icon>
             }
           </div>
-          <input type="file" accept="image/*,application/pdf" multiple #fileInput (change)="handleFileSelect($event)" style="display: none;">
+          <input type="file" accept="image/*,application/pdf,.pdf" multiple #fileInput (change)="handleFileSelect($event)" style="display: none;">
+        </div>
+
+        <div class="library-header-bar">
+          <div class="library-title-group">
+            <span class="library-count">{{ sortedDocuments.length }} {{ sortedDocuments.length === 1 ? 'document' : 'documents' }}</span>
+          </div>
+
+          <div class="library-controls-group">
+            <button type="button" class="ctrl-btn sort-btn" (click)="presentSortOptions()" [title]="'Sort by ' + getSortLabel(currentSort)">
+              <ion-icon name="swap-vertical-outline"></ion-icon>
+              <span class="sort-text">{{ getSortLabel(currentSort) }}</span>
+            </button>
+
+            <div class="view-toggle-pill">
+              <button
+                type="button"
+                class="toggle-btn"
+                [class.active]="viewMode === 'grid'"
+                (click)="setViewMode('grid')"
+                title="Grid View"
+                aria-label="Grid View"
+              >
+                <ion-icon name="grid-outline"></ion-icon>
+              </button>
+              <button
+                type="button"
+                class="toggle-btn"
+                [class.active]="viewMode === 'list'"
+                (click)="setViewMode('list')"
+                title="List View"
+                aria-label="List View"
+              >
+                <ion-icon name="list-outline"></ion-icon>
+              </button>
+            </div>
+          </div>
         </div>
 
         <div class="content-grid">
-          @if (filteredDocuments.length === 0) {
+          @if (sortedDocuments.length === 0) {
             <div class="empty-state">
               <div class="empty-icon-container">
                 <ion-icon name="document-text-outline"></ion-icon>
@@ -44,31 +98,92 @@
             </div>
           }
 
-          <ion-grid>
-            <ion-row>
-              @for (doc of filteredDocuments; track $index) {
-                <ion-col size="4" size-sm="3" size-md="2">
-                  <div class="doc-card" (click)="openDocument(doc)">
-                    <div class="doc-preview">
-                      @if (doc.thumbnail) {
-                        <img [src]="getThumbnailUrl(doc)" alt="doc thumbnail" class="doc-thumb-img" />
-                      } @else if (doc.type === 'pdf') {
-                        <ion-icon name="document-outline" color="primary"></ion-icon>
-                      } @else {
-                        <ion-icon name="image-outline" color="primary"></ion-icon>
-                      }
-                      
-                      <div class="more-options" (click)="$event.stopPropagation(); presentDocumentOptions(doc)">
-                        <ion-icon name="ellipsis-vertical"></ion-icon>
+          @if (sortedDocuments.length > 0 && viewMode === 'grid') {
+            <ion-grid class="doc-grid-view">
+              <ion-row>
+                @for (doc of sortedDocuments; track $index) {
+                  <ion-col size="4" size-sm="3" size-md="2">
+                    <div class="doc-card" (click)="openDocument(doc)">
+                      <div class="doc-preview">
+                        @if (doc.thumbnail) {
+                          <img [src]="getThumbnailUrl(doc)" alt="doc thumbnail" class="doc-thumb-img" />
+                        } @else if (isPdfDoc(doc)) {
+                          <ion-icon name="document-outline" color="primary"></ion-icon>
+                        } @else {
+                          <ion-icon name="image-outline" color="primary"></ion-icon>
+                        }
+
+                        <span class="type-badge-preview" [class.pdf]="isPdfDoc(doc)">
+                          {{ isPdfDoc(doc) ? 'PDF' : 'IMG' }}
+                        </span>
+
+                        @if (isPdfDoc(doc) && getDocPageCount(doc) > 1) {
+                          <span class="page-count-badge">{{ getDocPageCount(doc) }}p</span>
+                        }
+
+                        <div class="more-options" (click)="$event.stopPropagation(); presentDocumentOptions(doc)">
+                          <ion-icon name="ellipsis-vertical"></ion-icon>
+                        </div>
+                      </div>
+
+                      <span class="doc-name" [title]="doc.name">{{ doc.name }}</span>
+                      <div class="doc-card-meta">
+                        <span class="doc-date">{{ formatDate(doc.date) }}</span>
+                        @if (doc.fileSize) {
+                          <span class="meta-dot">•</span>
+                          <span class="doc-size">{{ formatFileSize(doc.fileSize) }}</span>
+                        }
                       </div>
                     </div>
-                    <span class="doc-name">{{ doc.name }}</span>
-                    <span class="doc-date">{{ doc.date }}</span>
+                  </ion-col>
+                }
+              </ion-row>
+            </ion-grid>
+          }
+
+          @if (sortedDocuments.length > 0 && viewMode === 'list') {
+            <div class="doc-list-view">
+              @for (doc of sortedDocuments; track $index) {
+                <div class="doc-list-item" (click)="openDocument(doc)">
+                  <div class="doc-list-thumb">
+                    @if (doc.thumbnail) {
+                      <img [src]="getThumbnailUrl(doc)" alt="doc thumbnail" class="list-thumb-img" />
+                    } @else if (isPdfDoc(doc)) {
+                      <ion-icon name="document-outline" color="primary"></ion-icon>
+                    } @else {
+                      <ion-icon name="image-outline" color="primary"></ion-icon>
+                    }
+                    <span class="type-badge" [class.pdf]="isPdfDoc(doc)">
+                      {{ isPdfDoc(doc) ? 'PDF' : 'IMG' }}
+                    </span>
                   </div>
-                </ion-col>
+
+                  <div class="doc-list-info">
+                    <div class="doc-list-name-row">
+                      <span class="doc-list-name" [title]="doc.name">{{ doc.name }}</span>
+                    </div>
+                    <div class="doc-list-meta-row">
+                      @if (isPdfDoc(doc)) {
+                        <span class="meta-item pages-meta">{{ getDocPageCount(doc) }} {{ getDocPageCount(doc) === 1 ? 'page' : 'pages' }}</span>
+                        <span class="meta-dot">•</span>
+                      }
+                      @if (doc.fileSize) {
+                        <span class="meta-item size-meta">{{ formatFileSize(doc.fileSize) }}</span>
+                        <span class="meta-dot">•</span>
+                      }
+                      <span class="meta-item date-meta">{{ formatDate(doc.date) }}</span>
+                    </div>
+                  </div>
+
+                  <div class="doc-list-actions">
+                    <button type="button" class="list-more-btn" (click)="$event.stopPropagation(); presentDocumentOptions(doc)" title="Options">
+                      <ion-icon name="ellipsis-vertical"></ion-icon>
+                    </button>
+                  </div>
+                </div>
               }
-            </ion-row>
-          </ion-grid>
+            </div>
+          }
         </div>
       </ion-content>
     </div>
