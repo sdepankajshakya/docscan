@@ -18,9 +18,18 @@ import {
     addCircleOutline,
     cameraOutline,
     imagesOutline,
-    checkmarkDoneOutline
+    checkmarkDoneOutline,
+    contrastOutline,
+    contrast,
+    colorPaletteOutline,
+    colorWandOutline,
+    optionsOutline,
+    refreshOutline,
+    sparklesOutline,
+    sunnyOutline,
+    copyOutline
 } from 'ionicons/icons';
-import { DocumentProcessingService, FilterType, ScannedDocument, releaseCanvas } from '../../services/doc-processing.service';
+import { DocumentProcessingService, FilterType, ScannedDocument, ManualAdjustments, isDefaultAdjustments, releaseCanvas } from '../../services/doc-processing.service';
 import { DeviceCapabilityService } from '../../services/device-capability.service';
 import { BoundedMemoryCache } from '../../services/bounded-cache';
 import { Filesystem, Directory } from '@capacitor/filesystem';
@@ -52,12 +61,14 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
     public loadingMessage = 'Loading document...';
     public canCancel = false;
     private exportAbortController: AbortController | null = null;
+    public applyAllAbortController: AbortController | null = null;
 
     public currentPage = 0;
     public totalPages = 0;
     public allPreviewData: string[] = []; // Lightweight thumbnails for UI strip
     private allFullResData: string[] = []; // High-res images / file paths
     public pageFilters: FilterType[] = []; // Individual filter for each page
+    public wasPasswordProtected = false;
 
     public draggedIndex: number | null = null;
     public dragOverIndex: number | null = null;
@@ -77,8 +88,89 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
     private currentRenderedPage?: number;
     private filterCache = new BoundedMemoryCache<string, ImageData>({ maxEntries: 6 });
 
+    public bwSensitivity: number = 7;
+    public brightnessLevel: number = 40;
+    public isInvertedView: boolean = false;
+
+    // Manual Adjustments state
+    public activeTab: 'filters' | 'adjust' = 'filters';
+    public manualAdjustments: ManualAdjustments = { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 };
+    public pageAdjustments: ManualAdjustments[] = [];
+    private adjustRafId: number | null = null;
+
+    public setTab(tab: 'filters' | 'adjust'): void {
+        this.activeTab = tab;
+        this.cdr.detectChanges();
+    }
+
+    public hasActiveAdjustments(): boolean {
+        return !isDefaultAdjustments(this.manualAdjustments);
+    }
+
+    public onAdjustmentChange(type: keyof ManualAdjustments, event: Event): void {
+        const val = parseInt((event.target as HTMLInputElement).value, 10);
+        if (!isNaN(val)) {
+            this.manualAdjustments[type] = val;
+            this.pageAdjustments[this.currentPage] = { ...this.manualAdjustments };
+            this.syncActiveDocument();
+            this.debouncedReapply();
+        }
+    }
+
+    public resetAdjustments(): void {
+        this.manualAdjustments = { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 };
+        this.pageAdjustments[this.currentPage] = { ...this.manualAdjustments };
+        this.syncActiveDocument();
+        this.reapplyActiveFilter();
+    }
+
+    private debouncedReapply(): void {
+        if (this.adjustRafId) cancelAnimationFrame(this.adjustRafId);
+        this.adjustRafId = requestAnimationFrame(() => {
+            this.adjustRafId = null;
+            this.reapplyActiveFilter();
+        });
+    }
+
+    public toggleInvertView(): void {
+        this.isInvertedView = !this.isInvertedView;
+        this.cdr.detectChanges();
+    }
+
+    public onBwSensitivityChange(event: Event): void {
+        const val = parseInt((event.target as HTMLInputElement).value, 10);
+        if (!isNaN(val) && val >= 2 && val <= 20) {
+            this.bwSensitivity = val;
+            this.reapplyActiveFilter();
+        }
+    }
+
+    public onBrightnessChange(event: Event): void {
+        const val = parseInt((event.target as HTMLInputElement).value, 10);
+        if (!isNaN(val) && val >= 10 && val <= 80) {
+            this.brightnessLevel = val;
+            this.reapplyActiveFilter();
+        }
+    }
+
+    public reapplyActiveFilter(): void {
+        if (!this.canvasRef || !this.originalImageData) return;
+        this.filterCache.delete(this.getFilterCacheKey(this.currentPage, this.activeFilter));
+        this.filterCache.delete(`${this.currentPage}_${this.activeFilter}`);
+        this.currentRenderedFilter = undefined;
+        this.selectFilter(this.activeFilter);
+    }
+
     private getFilterCacheKey(pageIndex: number, filter: FilterType): string {
-        return `${pageIndex}_${filter}`;
+        const adj = this.manualAdjustments;
+        const adjKey = isDefaultAdjustments(adj) ? '' : `_${adj.brightness}_${adj.contrast}_${adj.sharpness}_${adj.saturation}`;
+        if (filter === 'adaptive-threshold') {
+            return `${pageIndex}_${filter}_${this.bwSensitivity}${adjKey}`;
+        }
+        if (filter === 'brightness') {
+            return `${pageIndex}_${filter}_${this.brightnessLevel}${adjKey}`;
+        }
+        return `${pageIndex}_${filter}${adjKey}`;
     }
 
     public getFilterDisplayName(filter: FilterType): string {
@@ -102,9 +194,7 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
         { type: 'high-contrast', label: 'Contrast' },
         { type: 'brightness', label: 'Bright' },
         { type: 'vibrant', label: 'Vibrant' },
-        { type: 'sepia', label: 'Sepia' },
-        { type: 'print-bw', label: 'Print B&W' },
-        { type: 'invert', label: 'Invert' }
+        { type: 'print-bw', label: 'Print B&W' }
     ];
 
     public filterPreviewUrls: { [key in FilterType]?: string } = {};
@@ -170,7 +260,10 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
                     thumbW,
                     thumbH
                 );
-                this.docService.applyFilterToBuffer(workingData.data, thumbW, thumbH, f.type);
+                this.docService.applyFilterToBuffer(workingData.data, thumbW, thumbH, f.type, {
+                    thresholdC: this.bwSensitivity,
+                    brightnessAmount: this.brightnessLevel
+                });
                 tempCtx.putImageData(workingData, 0, 0);
                 const previewUrl = tempCanvas.toDataURL('image/jpeg', 0.65);
                 this.filterPreviewUrls[f.type] = previewUrl;
@@ -208,9 +301,23 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
             addCircleOutline,
             cameraOutline,
             imagesOutline,
-            checkmarkDoneOutline
+            checkmarkDoneOutline,
+            contrastOutline,
+            contrast,
+            colorPaletteOutline,
+            colorWandOutline,
+            optionsOutline,
+            refreshOutline,
+            sparklesOutline,
+            sunnyOutline,
+            copyOutline
         });
     }
+
+    private isViewInitialized = false;
+    private isRefreshing = false;
+    private thumbnailQueueEpoch = 0;
+    private isGeneratingThumbnails = false;
 
     ngOnInit() {
         this.initOrUpdateDocumentState();
@@ -220,7 +327,7 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
                 filter((e): e is NavigationEnd => e instanceof NavigationEnd)
             ).subscribe((e: NavigationEnd) => {
                 const url = e.urlAfterRedirects || e.url;
-                if ((url === '/editor' || url.startsWith('/editor')) && this.canvasRef && this.allPreviewData.length > 0) {
+                if ((url === '/editor' || url.startsWith('/editor')) && this.isViewInitialized && this.canvasRef) {
                     this.refreshFromActiveDocument();
                 }
             });
@@ -230,6 +337,9 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
     ngOnDestroy() {
         if (this.exportAbortController) {
             this.exportAbortController.abort();
+        }
+        if (this.applyAllAbortController) {
+            this.applyAllAbortController.abort();
         }
         if (this.routerSub) {
             this.routerSub.unsubscribe();
@@ -247,10 +357,14 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
     }
 
     async ionViewWillEnter() {
+        if (!this.canvasRef) {
+            return;
+        }
         await this.refreshFromActiveDocument();
     }
 
     ngAfterViewInit() {
+        this.isViewInitialized = true;
         const activeDoc = this.docService.getActiveDocument();
         if (!activeDoc) {
             console.error('No active document found');
@@ -265,57 +379,32 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
     public async getPageDataUrl(index: number): Promise<string> {
         const item = this.allFullResData[index];
         if (!item) return '';
-        if (item.startsWith('data:')) return item;
+        if (item.startsWith('data:') || item.startsWith('blob:')) return item;
         return await this.docService.resolvePageDataUrl(item);
     }
-
-    private isGeneratingThumbnails = false;
 
     private async loadImage() {
         this.loading = true;
         this.loadingMessage = 'Loading document...';
 
-        const config = this.deviceCapabilityService.getAdaptiveConfig();
-
-        if (this.totalPages <= 25) {
-            // For smaller documents, generate all thumbnails smoothly
-            this.loadingMessage = 'Generating previews...';
-            const previews: string[] = [];
-            for (let i = 0; i < this.allFullResData.length; i++) {
-                const thumb = await this.docService.createThumbnail(
-                    this.allFullResData[i],
-                    config.thumbnailResolution,
-                    config.thumbnailQuality
-                );
-                previews.push(thumb);
-                if (i % config.thumbnailBatchSize === 0 && i > 0 && config.thumbnailYieldMs > 0) {
-                    await new Promise(r => setTimeout(r, config.thumbnailYieldMs));
-                }
-            }
-            this.allPreviewData = previews;
-        } else {
-            // For large documents (e.g. 50 to 1,000+ pages), only generate the active window
-            this.allPreviewData = new Array(this.totalPages).fill('');
-            await this.ensureThumbnailsForWindow(this.currentPage);
-        }
+        this.allPreviewData = new Array(this.totalPages).fill('');
+        await this.ensureThumbnailsForWindow(this.currentPage);
 
         await this.loadCurrentPage();
         this.loading = false;
         this.cdr.detectChanges();
 
-        if (this.totalPages > 25) {
-            this.scheduleBackgroundThumbnails();
-        }
+        this.scheduleBackgroundThumbnails();
     }
 
     public async ensureThumbnailsForWindow(centerIndex: number): Promise<void> {
         const config = this.deviceCapabilityService.getAdaptiveConfig();
-        const windowRadius = config.tier === 'low' ? 6 : (config.tier === 'mid' ? 10 : 15);
+        const windowRadius = config.tier === 'low' ? 3 : 5;
         const start = Math.max(0, centerIndex - windowRadius);
         const end = Math.min(this.totalPages - 1, centerIndex + windowRadius);
 
         // Memory pressure check: if heap is critical, evict thumbnails far from centerIndex
-        if (this.deviceCapabilityService.isMemoryPressureCritical() && this.totalPages > 30) {
+        if (this.deviceCapabilityService.isMemoryPressureCritical() && this.totalPages > 20) {
             const evictDistance = windowRadius * 2;
             for (let i = 0; i < this.totalPages; i++) {
                 if (Math.abs(i - centerIndex) > evictDistance && this.allPreviewData[i]) {
@@ -354,34 +443,51 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
     }
 
     private scheduleBackgroundThumbnails() {
-        if (this.isGeneratingThumbnails) return;
-        this.isGeneratingThumbnails = true;
+        const currentEpoch = ++this.thumbnailQueueEpoch;
 
         setTimeout(async () => {
-            const config = this.deviceCapabilityService.getAdaptiveConfig();
-            for (let i = 0; i < this.totalPages; i++) {
-                // If destroyed or navigated away
-                if (!this.canvasRef) break;
+            if (this.isGeneratingThumbnails) return;
+            this.isGeneratingThumbnails = true;
 
-                // Stop if memory pressure is critical
-                if (this.deviceCapabilityService.isMemoryPressureCritical()) {
-                    break;
+            try {
+                // Priority queue radiating outwards from currentPage:
+                const queue: number[] = [];
+                for (let offset = 1; offset < this.totalPages; offset++) {
+                    const next = this.currentPage + offset;
+                    const prev = this.currentPage - offset;
+                    if (next < this.totalPages && !this.allPreviewData[next]) queue.push(next);
+                    if (prev >= 0 && !this.allPreviewData[prev]) queue.push(prev);
                 }
 
-                if (!this.allPreviewData[i] && this.allFullResData[i]) {
-                    this.allPreviewData[i] = await this.docService.createThumbnail(
-                        this.allFullResData[i],
-                        config.thumbnailResolution,
-                        config.thumbnailQuality
-                    );
-                    if (i % config.thumbnailBatchSize === 0) {
-                        this.cdr.detectChanges();
-                        await new Promise(r => setTimeout(r, Math.max(16, config.thumbnailYieldMs)));
+                const config = this.deviceCapabilityService.getAdaptiveConfig();
+                let count = 0;
+
+                for (const idx of queue) {
+                    if (currentEpoch !== this.thumbnailQueueEpoch || !this.canvasRef) break;
+
+                    if (this.deviceCapabilityService.isMemoryPressureCritical()) {
+                        break;
+                    }
+
+                    if (!this.allPreviewData[idx] && this.allFullResData[idx]) {
+                        this.allPreviewData[idx] = await this.docService.createThumbnail(
+                            this.allFullResData[idx],
+                            config.thumbnailResolution,
+                            config.thumbnailQuality
+                        );
+                        count++;
+
+                        // Yield generously to main UI thread every 2 thumbnails so gestures / swipes remain 60fps
+                        if (count % 2 === 0) {
+                            this.cdr.detectChanges();
+                            await new Promise(r => setTimeout(r, Math.max(30, config.thumbnailYieldMs)));
+                        }
                     }
                 }
+            } finally {
+                this.isGeneratingThumbnails = false;
             }
-            this.isGeneratingThumbnails = false;
-        }, 300);
+        }, 150);
     }
 
     private initOrUpdateDocumentState() {
@@ -392,6 +498,7 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
 
         this.originalName = activeDoc.originalName;
         this.originalDoc = activeDoc.originalDoc;
+        this.wasPasswordProtected = !!activeDoc.wasPasswordProtected;
 
         const rawImages = (activeDoc.images && activeDoc.images.length > 0)
             ? [...activeDoc.images]
@@ -406,98 +513,125 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
             this.pageFilters = new Array(this.totalPages).fill('original');
         }
 
+        if (activeDoc.pageAdjustments && activeDoc.pageAdjustments.length === this.totalPages) {
+            this.pageAdjustments = activeDoc.pageAdjustments.map(a => ({ ...a }));
+        } else if (this.pageAdjustments.length !== this.totalPages) {
+            this.pageAdjustments = Array.from({ length: this.totalPages }, () => ({ brightness: 0, contrast: 0, sharpness: 0, saturation: 0 }));
+        }
+
         if (activeDoc.currentPage !== undefined && activeDoc.currentPage < this.totalPages) {
             this.currentPage = activeDoc.currentPage;
         } else if (this.currentPage >= this.totalPages) {
             this.currentPage = 0;
         }
 
+        this.manualAdjustments = this.pageAdjustments[this.currentPage]
+            ? { ...this.pageAdjustments[this.currentPage] }
+            : { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 };
+
         this.activeFilter = this.pageFilters[this.currentPage] || 'original';
+        this.manualAdjustments = this.pageAdjustments[this.currentPage]
+            ? { ...this.pageAdjustments[this.currentPage] }
+            : { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 };
     }
 
     public async refreshFromActiveDocument(forceFull = false) {
-        const activeDoc = this.docService.getActiveDocument();
-        if (!activeDoc) {
-            return;
-        }
+        if (this.isRefreshing) return;
+        this.isRefreshing = true;
 
-        this.originalName = activeDoc.originalName;
-        this.originalDoc = activeDoc.originalDoc;
+        try {
+            const activeDoc = this.docService.getActiveDocument();
+            if (!activeDoc) {
+                return;
+            }
 
-        const rawImages = (activeDoc.images && activeDoc.images.length > 0)
-            ? [...activeDoc.images]
-            : (activeDoc.image ? [activeDoc.image] : []);
+            this.originalName = activeDoc.originalName;
+            this.originalDoc = activeDoc.originalDoc;
+            this.wasPasswordProtected = !!activeDoc.wasPasswordProtected;
 
-        if (rawImages.length === 0) {
-            return;
-        }
+            const rawImages = (activeDoc.images && activeDoc.images.length > 0)
+                ? [...activeDoc.images]
+                : (activeDoc.image ? [activeDoc.image] : []);
 
-        // Check if full-res images or count changed
-        let hasChanges = forceFull || (this.currentRenderedPage === undefined) || (rawImages.length !== this.allFullResData.length) || (this.allPreviewData.length !== rawImages.length) || (rawImages.length <= 25 && this.allPreviewData.some(p => !p));
-        if (!hasChanges) {
-            for (let i = 0; i < rawImages.length; i++) {
-                if (rawImages[i] !== this.allFullResData[i]) {
-                    hasChanges = true;
-                    break;
+            if (rawImages.length === 0) {
+                return;
+            }
+
+            // Check if full-res images, count, or active page thumbnail changed
+            let hasChanges = forceFull || (rawImages.length !== this.allFullResData.length) || (this.allPreviewData.length !== rawImages.length) || !this.allPreviewData[this.currentPage];
+            if (!hasChanges) {
+                for (let i = 0; i < rawImages.length; i++) {
+                    if (rawImages[i] !== this.allFullResData[i]) {
+                        hasChanges = true;
+                        break;
+                    }
                 }
             }
-        }
 
-        // If no image changes, check if currentPage changed in activeDoc
-        if (!hasChanges) {
-            if (activeDoc.currentPage !== undefined && activeDoc.currentPage < rawImages.length && activeDoc.currentPage !== this.currentPage) {
-                this.currentPage = activeDoc.currentPage;
-                this.activeFilter = this.pageFilters[this.currentPage] || 'original';
-                await this.loadCurrentPage();
-                this.cdr.detectChanges();
-            }
-            return;
-        }
-
-        // Invalidate filter cache and preview cache for changed pages
-        for (let i = 0; i < rawImages.length; i++) {
-            if (i >= this.allFullResData.length || rawImages[i] !== this.allFullResData[i]) {
-                for (const f of this.availableFilters) {
-                    this.filterCache.delete(this.getFilterCacheKey(i, f.type));
-                    this.filterPreviewCache.delete(`${i}_${f.type}`);
+            // If no image changes, check if currentPage changed in activeDoc
+            if (!hasChanges) {
+                if (activeDoc.currentPage !== undefined && activeDoc.currentPage < rawImages.length && activeDoc.currentPage !== this.currentPage) {
+                    this.currentPage = activeDoc.currentPage;
+                    this.activeFilter = this.pageFilters[this.currentPage] || 'original';
+        this.manualAdjustments = this.pageAdjustments[this.currentPage]
+            ? { ...this.pageAdjustments[this.currentPage] }
+            : { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 };
+                    await this.loadCurrentPage();
+                    this.cdr.detectChanges();
                 }
+                return;
             }
-        }
-        this.filterPreviewUrls = {};
-        this.currentRenderedFilter = undefined;
-        this.currentRenderedPage = undefined;
 
-        // Sync page filters
-        if (activeDoc.pageFilters && activeDoc.pageFilters.length === rawImages.length) {
-            this.pageFilters = [...activeDoc.pageFilters];
-        } else if (this.pageFilters.length !== rawImages.length) {
-            const oldFilters = [...this.pageFilters];
-            this.pageFilters = new Array(rawImages.length).fill('original');
-            for (let i = 0; i < Math.min(oldFilters.length, rawImages.length); i++) {
-                this.pageFilters[i] = oldFilters[i];
-            }
-        }
-
-        // Update current page
-        if (activeDoc.currentPage !== undefined && activeDoc.currentPage < rawImages.length) {
-            this.currentPage = activeDoc.currentPage;
-        } else if (this.currentPage >= rawImages.length) {
-            this.currentPage = Math.max(0, rawImages.length - 1);
-        }
-
-        this.totalPages = rawImages.length;
-        this.activeFilter = this.pageFilters[this.currentPage] || 'original';
-
-        // Update previews: for large documents (>25 pages), generate only the active window
-        // and schedule the rest in the background to avoid freezing the UI for 15-20s.
-        if (this.totalPages > 25) {
+            // Invalidate filter cache and preview cache for changed pages
             for (let i = 0; i < rawImages.length; i++) {
                 if (i >= this.allFullResData.length || rawImages[i] !== this.allFullResData[i]) {
+                    for (const f of this.availableFilters) {
+                        this.filterCache.delete(this.getFilterCacheKey(i, f.type));
+                        this.filterPreviewCache.delete(`${i}_${f.type}`);
+                    }
                     if (i < this.allPreviewData.length) {
                         this.allPreviewData[i] = '';
                     }
                 }
             }
+            this.filterPreviewUrls = {};
+            this.currentRenderedFilter = undefined;
+            this.currentRenderedPage = undefined;
+
+            // Sync page filters
+            if (activeDoc.pageFilters && activeDoc.pageFilters.length === rawImages.length) {
+                this.pageFilters = [...activeDoc.pageFilters];
+            } else if (this.pageFilters.length !== rawImages.length) {
+                const oldFilters = [...this.pageFilters];
+                this.pageFilters = new Array(rawImages.length).fill('original');
+                for (let i = 0; i < Math.min(oldFilters.length, rawImages.length); i++) {
+                    this.pageFilters[i] = oldFilters[i];
+                }
+            }
+
+            // Sync page adjustments
+            if (activeDoc.pageAdjustments && activeDoc.pageAdjustments.length === rawImages.length) {
+                this.pageAdjustments = activeDoc.pageAdjustments.map(a => ({ ...a }));
+            } else if (this.pageAdjustments.length !== rawImages.length) {
+                const oldAdj = [...this.pageAdjustments];
+                this.pageAdjustments = Array.from({ length: rawImages.length }, (_, idx) =>
+                    oldAdj[idx] ? { ...oldAdj[idx] } : { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 }
+                );
+            }
+
+            // Update current page
+            if (activeDoc.currentPage !== undefined && activeDoc.currentPage < rawImages.length) {
+                this.currentPage = activeDoc.currentPage;
+            } else if (this.currentPage >= rawImages.length) {
+                this.currentPage = Math.max(0, rawImages.length - 1);
+            }
+
+            this.totalPages = rawImages.length;
+            this.activeFilter = this.pageFilters[this.currentPage] || 'original';
+        this.manualAdjustments = this.pageAdjustments[this.currentPage]
+            ? { ...this.pageAdjustments[this.currentPage] }
+            : { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 };
+
             this.allFullResData = [...rawImages];
             if (this.allPreviewData.length !== this.totalPages) {
                 const oldPreviews = [...this.allPreviewData];
@@ -506,35 +640,20 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
                     this.allPreviewData[i] = oldPreviews[i];
                 }
             }
+
             await this.ensureThumbnailsForWindow(this.currentPage);
-            this.scheduleBackgroundThumbnails();
-        } else {
-            const updatedPreviews: string[] = [];
-            for (let i = 0; i < rawImages.length; i++) {
-                if (!forceFull && i < this.allPreviewData.length && i < this.allFullResData.length && rawImages[i] === this.allFullResData[i] && this.allPreviewData[i]) {
-                    // Image untouched, preserve existing preview
-                    updatedPreviews.push(this.allPreviewData[i]);
-                } else {
-                    // New or modified (e.g. cropped) page: generate fresh lightweight thumbnail
-                    const thumb = await this.docService.createThumbnail(rawImages[i], 200, 0.70);
-                    updatedPreviews.push(thumb);
-                    if (i % 3 === 0) {
-                        await new Promise(r => setTimeout(r, 0));
-                    }
-                }
+
+            if (this.canvasRef) {
+                await this.loadCurrentPage();
             }
 
-            this.allFullResData = [...rawImages];
-            this.allPreviewData = updatedPreviews;
+            this.loading = false;
+            this.syncActiveDocument();
+            this.cdr.detectChanges();
+            this.scheduleBackgroundThumbnails();
+        } finally {
+            this.isRefreshing = false;
         }
-
-        if (this.canvasRef) {
-            await this.loadCurrentPage();
-        }
-
-        this.loading = false;
-        this.syncActiveDocument();
-        this.cdr.detectChanges();
     }
 
     private async loadCurrentPage() {
@@ -557,11 +676,16 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
         this.originalImageData = result.original;
         this.updateFilterPreviews();
 
-        // Sync active filter with current page's filter
+        // Sync active filter and adjustments with current page
         const targetFilter = this.pageFilters[this.currentPage] || 'original';
         this.activeFilter = targetFilter;
+        this.manualAdjustments = this.pageAdjustments[this.currentPage]
+            ? { ...this.pageAdjustments[this.currentPage] }
+            : { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 };
 
-        if (targetFilter === 'original') {
+        const hasManual = !isDefaultAdjustments(this.manualAdjustments);
+
+        if (targetFilter === 'original' && !hasManual) {
             this.currentRenderedFilter = 'original';
             this.currentRenderedPage = this.currentPage;
             this.isApplyingFilter = false;
@@ -570,7 +694,8 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
         }
 
         // Fast path: check LRU cache for already processed filter on this page
-        const cached = this.filterCache.get(this.getFilterCacheKey(this.currentPage, targetFilter));
+        const cached = this.filterCache.get(this.getFilterCacheKey(this.currentPage, targetFilter))
+            || this.filterCache.get(`${this.currentPage}_${targetFilter}`);
         if (cached) {
             const ctx = this.canvasRef.nativeElement.getContext('2d', { willReadFrequently: true });
             if (ctx) {
@@ -591,7 +716,11 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
         const pageIdx = this.currentPage;
 
         try {
-            const filtered = await this.docService.applyFilterOffThread(this.originalImageData, targetFilter);
+            const filtered = await this.docService.applyFilterOffThread(this.originalImageData, targetFilter, false, {
+                thresholdC: this.bwSensitivity,
+                brightnessAmount: this.brightnessLevel,
+                manualAdjustments: this.manualAdjustments
+            });
             if (seq === this.filterSequence && this.canvasRef) {
                 const ctx = this.canvasRef.nativeElement.getContext('2d', { willReadFrequently: true });
                 if (ctx) {
@@ -615,11 +744,13 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
         if (index >= 0 && index < this.totalPages && index !== this.currentPage) {
             this.currentPage = index;
             this.activeFilter = this.pageFilters[this.currentPage] || 'original';
+        this.manualAdjustments = this.pageAdjustments[this.currentPage]
+            ? { ...this.pageAdjustments[this.currentPage] }
+            : { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 };
             this.syncActiveDocument();
             await this.loadCurrentPage();
-            if (this.totalPages > 25) {
-                this.ensureThumbnailsForWindow(this.currentPage);
-            }
+            await this.ensureThumbnailsForWindow(this.currentPage);
+            this.scheduleBackgroundThumbnails();
         }
     }
 
@@ -627,11 +758,13 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
         if (this.currentPage < this.totalPages - 1) {
             this.currentPage++;
             this.activeFilter = this.pageFilters[this.currentPage] || 'original';
+        this.manualAdjustments = this.pageAdjustments[this.currentPage]
+            ? { ...this.pageAdjustments[this.currentPage] }
+            : { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 };
             this.syncActiveDocument();
             await this.loadCurrentPage();
-            if (this.totalPages > 25) {
-                this.ensureThumbnailsForWindow(this.currentPage);
-            }
+            await this.ensureThumbnailsForWindow(this.currentPage);
+            this.scheduleBackgroundThumbnails();
         }
     }
 
@@ -639,17 +772,19 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
         if (this.currentPage > 0) {
             this.currentPage--;
             this.activeFilter = this.pageFilters[this.currentPage] || 'original';
+        this.manualAdjustments = this.pageAdjustments[this.currentPage]
+            ? { ...this.pageAdjustments[this.currentPage] }
+            : { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 };
             this.syncActiveDocument();
             await this.loadCurrentPage();
-            if (this.totalPages > 25) {
-                this.ensureThumbnailsForWindow(this.currentPage);
-            }
+            await this.ensureThumbnailsForWindow(this.currentPage);
+            this.scheduleBackgroundThumbnails();
         }
     }
 
     public selectFilter(filter: FilterType) {
         this.activeFilter = filter;
-        this.pageFilters = new Array(this.totalPages).fill(filter);
+        this.pageFilters[this.currentPage] = filter;
         this.syncActiveDocument();
 
         // 1. Avoid unnecessary reprocessing if current page already has this filter rendered
@@ -659,21 +794,25 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
 
         if (!this.canvasRef || !this.originalImageData) return;
 
-        // 2. Original filter: restore original image data immediately in 0ms
-        if (filter === 'original') {
+        const hasManual = !isDefaultAdjustments(this.manualAdjustments);
+
+        // 2. Original filter: restore original image data immediately in 0ms (if no manual adjustments)
+        if (filter === 'original' && !hasManual) {
             const ctx = this.canvasRef.nativeElement.getContext('2d', { willReadFrequently: true });
             if (ctx) {
                 ctx.putImageData(this.originalImageData, 0, 0);
                 this.currentRenderedFilter = 'original';
                 this.currentRenderedPage = this.currentPage;
                 this.isApplyingFilter = false;
+                this.updateCurrentPageThumbnail(filter);
                 this.cdr.detectChanges();
             }
             return;
         }
 
         // 3. Fast path: check LRU cache for instant 0ms retrieval
-        const cached = this.filterCache.get(this.getFilterCacheKey(this.currentPage, filter));
+        const cached = this.filterCache.get(this.getFilterCacheKey(this.currentPage, filter))
+            || this.filterCache.get(`${this.currentPage}_${filter}`);
         if (cached) {
             const ctx = this.canvasRef.nativeElement.getContext('2d', { willReadFrequently: true });
             if (ctx) {
@@ -681,6 +820,7 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
                 this.currentRenderedFilter = filter;
                 this.currentRenderedPage = this.currentPage;
                 this.isApplyingFilter = false;
+                this.updateCurrentPageThumbnail(filter);
                 this.cdr.detectChanges();
             }
             return;
@@ -693,7 +833,11 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
         const seq = ++this.filterSequence;
         const pageIdx = this.currentPage;
 
-        this.docService.applyFilterOffThread(this.originalImageData, filter)
+        this.docService.applyFilterOffThread(this.originalImageData, filter, false, {
+            thresholdC: this.bwSensitivity,
+            brightnessAmount: this.brightnessLevel,
+            manualAdjustments: this.manualAdjustments
+        })
             .then(filtered => {
                 if (seq !== this.filterSequence || !this.canvasRef) return;
                 const ctx = this.canvasRef.nativeElement.getContext('2d', { willReadFrequently: true });
@@ -701,6 +845,7 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
                     ctx.putImageData(filtered, 0, 0);
                     this.currentRenderedFilter = filter;
                     this.currentRenderedPage = pageIdx;
+                    this.updateCurrentPageThumbnail(filter);
                 }
                 this.filterCache.set(this.getFilterCacheKey(pageIdx, filter), filtered);
             })
@@ -715,9 +860,172 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
             });
     }
 
-    public applyFilterToAll() {
-        this.pageFilters = new Array(this.totalPages).fill(this.activeFilter);
-        this.syncActiveDocument();
+    private updateCurrentPageThumbnail(filter: FilterType): void {
+        const pageIdx = this.currentPage;
+        if (this.canvasRef?.nativeElement) {
+            try {
+                const canvas = this.canvasRef.nativeElement;
+                const aspect = canvas.width / (canvas.height || 1);
+                const thumbCanvas = document.createElement('canvas');
+                thumbCanvas.width = 160;
+                thumbCanvas.height = Math.max(1, Math.round(160 / aspect));
+                const ctx = thumbCanvas.getContext('2d');
+                if (ctx) {
+                    ctx.drawImage(canvas, 0, 0, thumbCanvas.width, thumbCanvas.height);
+                    this.allPreviewData[pageIdx] = thumbCanvas.toDataURL('image/jpeg', 0.65);
+                    releaseCanvas(thumbCanvas);
+                    this.cdr.detectChanges();
+                    return;
+                }
+            } catch {
+                // Ignore and proceed to off-thread fallback
+            }
+        }
+        if (this.allFullResData[pageIdx]) {
+            this.docService.createFilteredThumbnail(
+                this.allFullResData[pageIdx],
+                filter,
+                160,
+                0.65,
+                {
+                    thresholdC: this.bwSensitivity,
+                    brightnessAmount: this.brightnessLevel,
+                    manualAdjustments: this.manualAdjustments
+                }
+            ).then(thumb => {
+                if (thumb && this.pageFilters[pageIdx] === filter) {
+                    this.allPreviewData[pageIdx] = thumb;
+                    this.cdr.detectChanges();
+                }
+            }).catch(() => {});
+        }
+    }
+
+    public async applyToAllPages(): Promise<void> {
+        if (this.totalPages <= 1) return;
+
+        const targetFilter = this.activeFilter;
+        const targetAdjustments = { ...this.manualAdjustments };
+        const targetOptions = {
+            thresholdC: this.bwSensitivity,
+            brightnessAmount: this.brightnessLevel,
+            manualAdjustments: targetAdjustments
+        };
+
+        this.applyAllAbortController = new AbortController();
+        const signal = this.applyAllAbortController.signal;
+
+        this.loading = true;
+        this.canCancel = true;
+        this.loadingMessage = `Applying to page 1 of ${this.totalPages} (0%)...`;
+        this.cdr.detectChanges();
+
+        const prevFilters = [...this.pageFilters];
+        const prevAdjustments = this.pageAdjustments.map(a => ({ ...a }));
+        const prevPreviews = [...this.allPreviewData];
+
+        try {
+            for (let i = 0; i < this.totalPages; i++) {
+                if (signal.aborted) {
+                    throw new Error('Cancelled by user');
+                }
+
+                this.pageFilters[i] = targetFilter;
+                this.pageAdjustments[i] = { ...targetAdjustments };
+
+                // Clear caches for this page
+                for (const f of this.availableFilters) {
+                    this.filterCache.delete(this.getFilterCacheKey(i, f.type));
+                    this.filterPreviewCache.delete(`${i}_${f.type}`);
+                }
+
+                // If this is the currently displayed page, update the canvas
+                if (i === this.currentPage && this.canvasRef && this.originalImageData) {
+                    if (targetFilter === 'original' && isDefaultAdjustments(targetAdjustments)) {
+                        const ctx = this.canvasRef.nativeElement.getContext('2d', { willReadFrequently: true });
+                        if (ctx) ctx.putImageData(this.originalImageData, 0, 0);
+                        this.currentRenderedFilter = 'original';
+                        this.currentRenderedPage = i;
+                    } else {
+                        const filtered = await this.docService.applyFilterOffThread(
+                            this.originalImageData,
+                            targetFilter,
+                            false,
+                            targetOptions
+                        );
+                        if (signal.aborted) throw new Error('Cancelled by user');
+                        const ctx = this.canvasRef.nativeElement.getContext('2d', { willReadFrequently: true });
+                        if (ctx) ctx.putImageData(filtered, 0, 0);
+                        this.currentRenderedFilter = targetFilter;
+                        this.currentRenderedPage = i;
+                        this.filterCache.set(this.getFilterCacheKey(i, targetFilter), filtered);
+                    }
+                }
+
+                // Generate thumbnail sequentially off-thread using bounded memory
+                if (this.allFullResData[i]) {
+                    const thumb = await this.docService.createFilteredThumbnail(
+                        this.allFullResData[i],
+                        targetFilter,
+                        160,
+                        0.65,
+                        targetOptions
+                    );
+                    if (signal.aborted) throw new Error('Cancelled by user');
+                    if (thumb) {
+                        this.allPreviewData[i] = thumb;
+                    }
+                }
+
+                const percent = Math.round(((i + 1) / this.totalPages) * 100);
+                this.loadingMessage = `Applying to page ${i + 1} of ${this.totalPages} (${percent}%)...`;
+                this.cdr.detectChanges();
+
+                // Yield to event loop to allow cancellation and responsive UI
+                await new Promise(r => setTimeout(r, 10));
+            }
+
+            this.syncActiveDocument();
+        } catch (err: any) {
+            if (signal.aborted || err?.message === 'Cancelled by user') {
+                this.pageFilters = prevFilters;
+                this.pageAdjustments = prevAdjustments;
+                this.allPreviewData = prevPreviews;
+                this.activeFilter = this.pageFilters[this.currentPage] || 'original';
+                this.manualAdjustments = this.pageAdjustments[this.currentPage]
+                    ? { ...this.pageAdjustments[this.currentPage] }
+                    : { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 };
+                this.syncActiveDocument();
+                await this.loadCurrentPage();
+            } else {
+                console.error('Error applying settings to all pages:', err);
+                this.pageFilters = prevFilters;
+                this.pageAdjustments = prevAdjustments;
+                this.allPreviewData = prevPreviews;
+                this.activeFilter = this.pageFilters[this.currentPage] || 'original';
+                this.manualAdjustments = this.pageAdjustments[this.currentPage]
+                    ? { ...this.pageAdjustments[this.currentPage] }
+                    : { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 };
+                this.syncActiveDocument();
+                await this.loadCurrentPage();
+
+                const alert = await this.alertCtrl.create({
+                    header: 'Error',
+                    message: 'Failed to apply settings to all pages. Original pages were preserved.',
+                    buttons: ['OK']
+                });
+                await alert.present();
+            }
+        } finally {
+            this.loading = false;
+            this.canCancel = false;
+            this.applyAllAbortController = null;
+            this.cdr.detectChanges();
+        }
+    }
+
+    public async applyFilterToAll(): Promise<void> {
+        await this.applyToAllPages();
     }
 
     public reorderPage(fromIndex: number, toIndex: number) {
@@ -736,6 +1044,9 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
         const [movedFilter] = this.pageFilters.splice(fromIndex, 1);
         this.pageFilters.splice(toIndex, 0, movedFilter);
 
+        const [movedAdj] = this.pageAdjustments.splice(fromIndex, 1);
+        this.pageAdjustments.splice(toIndex, 0, movedAdj || { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 });
+
         if (isCurrentPage) {
             this.currentPage = toIndex;
         } else if (fromIndex < this.currentPage && toIndex >= this.currentPage) {
@@ -745,6 +1056,9 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
         }
 
         this.activeFilter = this.pageFilters[this.currentPage] || 'original';
+        this.manualAdjustments = this.pageAdjustments[this.currentPage]
+            ? { ...this.pageAdjustments[this.currentPage] }
+            : { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 };
         this.filterCache.clear();
         this.filterPreviewCache.clear();
         this.filterPreviewUrls = {};
@@ -877,6 +1191,7 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
                         this.allFullResData.splice(this.currentPage, 1);
                         this.allPreviewData.splice(this.currentPage, 1);
                         this.pageFilters.splice(this.currentPage, 1);
+                        this.pageAdjustments.splice(this.currentPage, 1);
                         this.filterCache.clear();
                         this.filterPreviewCache.clear();
                         this.filterPreviewUrls = {};
@@ -1034,8 +1349,10 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
         this.allPreviewData.push(thumb);
 
         this.pageFilters.push('original');
+        this.pageAdjustments.push({ brightness: 0, contrast: 0, sharpness: 0, saturation: 0 });
         this.totalPages = this.allFullResData.length;
         this.currentPage = this.totalPages - 1;
+        this.manualAdjustments = { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 };
 
         this.syncActiveDocument();
     }
@@ -1047,7 +1364,15 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
             originalName: this.originalName,
             originalDoc: this.originalDoc,
             pageFilters: [...this.pageFilters],
-            currentPage: this.currentPage
+            pageAdjustments: [...this.pageAdjustments],
+            manualAdjustments: { ...this.manualAdjustments },
+            filterOptions: {
+                thresholdC: this.bwSensitivity,
+                brightnessAmount: this.brightnessLevel,
+                manualAdjustments: { ...this.manualAdjustments }
+            },
+            currentPage: this.currentPage,
+            wasPasswordProtected: this.wasPasswordProtected
         });
     }
 
@@ -1055,93 +1380,143 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
         if (this.exportAbortController) {
             this.exportAbortController.abort();
         }
+        if (this.applyAllAbortController) {
+            this.applyAllAbortController.abort();
+        }
     }
 
     cancel() {
         if (this.exportAbortController) {
             this.exportAbortController.abort();
         }
+        if (this.applyAllAbortController) {
+            this.applyAllAbortController.abort();
+        }
         this.docService.cleanupTempFiles();
         this.docService.clearActiveDocument();
         this.router.navigate(['/home'], { replaceUrl: true });
     }
 
+    private async confirmUnprotectedPdfSave(): Promise<boolean> {
+        return new Promise<boolean>(async (resolve) => {
+            const alert = await this.alertCtrl.create({
+                header: 'Unprotected PDF Export',
+                message: 'This document was unlocked from a password-protected PDF. The exported PDF cannot retain the original password protection and will be saved as an unprotected document. Do you wish to continue?',
+                buttons: [
+                    {
+                        text: 'Cancel',
+                        role: 'cancel',
+                        handler: () => resolve(false)
+                    },
+                    {
+                        text: 'Save Unprotected',
+                        role: 'confirm',
+                        handler: () => resolve(true)
+                    }
+                ]
+            });
+            await alert.present();
+        });
+    }
+
     async save() {
         if (!this.allFullResData.length || !this.canvasRef) return;
+        const tSaveStart = performance.now();
+
+        const activeDoc = this.docService.getActiveDocument();
+        const wasProtected = this.wasPasswordProtected || !!activeDoc?.wasPasswordProtected || !!this.originalDoc?.wasPasswordProtected;
+
+        if (wasProtected) {
+            const proceed = await this.confirmUnprotectedPdfSave();
+            if (!proceed) {
+                return;
+            }
+        }
+
+        const isExisting = !!(activeDoc && activeDoc.originalDoc);
+        const docName = activeDoc?.originalDoc?.name || this.originalName || 'Document';
+        this.docService.startSaveMetrics(docName, isExisting);
+
+        // Pause background thumbnail generation during export to avoid competing for worker/main-thread
+        this.thumbnailQueueEpoch++;
+        this.isGeneratingThumbnails = true;
 
         this.loading = true;
         this.canCancel = true;
-        this.loadingMessage = 'Processing document...';
+        this.loadingMessage = 'Saving document...';
         this.exportAbortController = new AbortController();
 
-        const total = this.allFullResData.length;
-        const processedPageRefs: string[] = [];
+        let lastProgressUiTime = 0;
+        this.docService.setExportProgressCallback((progress) => {
+            this.loadingMessage = `Processing page ${progress.page} of ${progress.total} (${progress.percentage}%)...`;
+            const now = performance.now();
+            if (progress.percentage === 100 || progress.page === 1 || now - lastProgressUiTime >= 50) {
+                lastProgressUiTime = now;
+                this.cdr.detectChanges();
+            }
+        });
+        this.docService.setExportAbortSignal(this.exportAbortController.signal);
+
+        if (activeDoc) {
+            activeDoc.pageFilters = [...this.pageFilters];
+            activeDoc.pageAdjustments = [...this.pageAdjustments];
+            activeDoc.manualAdjustments = { ...this.manualAdjustments };
+            activeDoc.filterOptions = {
+                thresholdC: this.bwSensitivity,
+                brightnessAmount: this.brightnessLevel,
+                manualAdjustments: { ...this.manualAdjustments }
+            };
+        }
 
         try {
-            // Process pages incrementally one-by-one to prevent heap spikes
-            for (let i = 0; i < total; i++) {
-                if (this.exportAbortController.signal.aborted) {
-                    throw new DOMException('Export cancelled', 'AbortError');
-                }
-
-                const pct = Math.round(((i + 1) / total) * 100);
-                this.loadingMessage = `Processing page ${i + 1} of ${total} (${pct}%)...`;
-                this.cdr.detectChanges();
-
-                const filter = this.pageFilters[i] || 'original';
-                const rawData = await this.getPageDataUrl(i);
-
-                // If no filter applied, preserve original data directly (zero re-encoding, zero memory bloat)
-                if (filter === 'original') {
-                    processedPageRefs.push(this.allFullResData[i]);
-                } else {
-                    // Apply filter at high resolution (2500px)
-                    const tempCanvas = document.createElement('canvas');
-                    try {
-                        const result = await this.docService.loadImageToCanvas(tempCanvas, rawData, 2500);
-                        this.docService.applyFilter(tempCanvas, filter, result.original);
-                        const filteredJpg = tempCanvas.toDataURL('image/jpeg', 0.95);
-
-                        // If multi-page, persist to temporary cache file to avoid accumulating gigabytes in RAM
-                        if (total > 3) {
-                            const tempFile = `temp_page_filt_${Date.now()}_${i}_${Math.floor(Math.random() * 10000)}.jpg`;
-                            await Filesystem.writeFile({
-                                path: tempFile,
-                                data: filteredJpg,
-                                directory: Directory.Cache
-                            });
-                            this.docService.registerTempFile(tempFile);
-                            processedPageRefs.push(tempFile);
-                        } else {
-                            processedPageRefs.push(filteredJpg);
-                        }
-                    } finally {
-                        releaseCanvas(tempCanvas);
-                    }
-                }
-
-                await new Promise(r => setTimeout(r, 0));
-            }
-
-            this.loadingMessage = 'Saving document...';
-            this.cdr.detectChanges();
-
+            const tThumbStart = performance.now();
             const canvas = this.canvasRef.nativeElement;
             const thumbnail = canvas.toDataURL('image/jpeg', 0.4);
+            if (this.docService.currentSaveMetrics) {
+                this.docService.currentSaveMetrics.thumbnailCaptureMs = performance.now() - tThumbStart;
+            }
 
-            const activeDoc = this.docService.getActiveDocument();
             if (activeDoc && activeDoc.originalDoc) {
-                let finalImageOrPdf = processedPageRefs[0];
-                const isMultiPage = processedPageRefs.length > 1;
+                let finalImageOrPdf = this.allFullResData[0];
+                const isMultiPage = this.allFullResData.length > 1;
                 const newType = (activeDoc.originalDoc.type === 'pdf' || isMultiPage) ? 'pdf' : 'image';
 
                 if (newType === 'pdf') {
-                    const pdfBlob = await this.docService.exportAsPDF(processedPageRefs, activeDoc.originalDoc.name, {
-                        abortSignal: this.exportAbortController.signal
+                    let lastExportUiTime = 0;
+                    const pdfBlob = await this.docService.exportAsPDF(this.allFullResData, activeDoc.originalDoc.name, {
+                        abortSignal: this.exportAbortController.signal,
+                        onProgress: (p) => {
+                            this.loadingMessage = `Processing page ${p.page} of ${p.total} (${p.percentage}%)...`;
+                            const now = performance.now();
+                            if (p.percentage === 100 || p.page === 1 || now - lastExportUiTime >= 50) {
+                                lastExportUiTime = now;
+                                this.cdr.detectChanges();
+                            }
+                        },
+                        pageFilters: this.pageFilters,
+                        pageAdjustments: this.pageAdjustments,
+                        filterOptions: {
+                            thresholdC: this.bwSensitivity,
+                            brightnessAmount: this.brightnessLevel,
+                            manualAdjustments: { ...this.manualAdjustments }
+                        }
                     });
-                    finalImageOrPdf = await this.blobToBase64(pdfBlob);
+                    const timestamp = new Date().getTime();
+                    const fileName = `doc_${timestamp}_${Math.floor(Math.random() * 1000)}.pdf`;
+                    await this.docService.saveBinaryFile(fileName, pdfBlob);
+                    finalImageOrPdf = fileName;
                 } else {
-                    finalImageOrPdf = await this.getPageDataUrl(0);
+                    const filter = this.pageFilters[0] || 'original';
+                    if (filter !== 'original' || !isDefaultAdjustments(this.manualAdjustments)) {
+                        const bytes = await this.docService.renderAndFilterImagePage(this.allFullResData[0], filter, undefined, false, {
+                            thresholdC: this.bwSensitivity,
+                            brightnessAmount: this.brightnessLevel,
+                            manualAdjustments: this.manualAdjustments
+                        });
+                        finalImageOrPdf = bytes ? this.docService.uint8ArrayToDataUrl(bytes) : await this.getPageDataUrl(0);
+                    } else {
+                        finalImageOrPdf = await this.getPageDataUrl(0);
+                    }
                 }
 
                 await this.docService.updateDocument(activeDoc.originalDoc, finalImageOrPdf, thumbnail, newType);
@@ -1154,10 +1529,10 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
                 }
 
                 // If multiple pages, always save as PDF
-                const format = processedPageRefs.length > 1 ? 'pdf' : 'image';
+                const format = this.allFullResData.length > 1 ? 'pdf' : 'image';
 
                 await this.docService.saveProcessedDocument(
-                    processedPageRefs,
+                    this.allFullResData,
                     name,
                     format,
                     thumbnail
@@ -1166,6 +1541,11 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
 
             this.loading = false;
             this.canCancel = false;
+            if (this.docService.currentSaveMetrics) {
+                this.docService.currentSaveMetrics.totalSaveMs = performance.now() - tSaveStart;
+                this.docService.currentSaveMetrics.pageCount = this.totalPages;
+                this.docService.finalizeAndLogSaveMetrics();
+            }
             this.docService.clearActiveDocument();
             this.router.navigate(['/home'], { replaceUrl: true });
         } catch (e: any) {
@@ -1184,6 +1564,10 @@ export class DocEditorComponent implements OnInit, AfterViewInit, ViewWillEnter,
                 });
                 await alert.present();
             }
+        } finally {
+            this.isGeneratingThumbnails = false;
+            this.docService.setExportProgressCallback(null);
+            this.docService.setExportAbortSignal(null);
         }
     }
 

@@ -46,7 +46,7 @@
   </div>
 
   <div class="canvas-wrapper">
-    <canvas #canvas></canvas>
+    <canvas #canvas [class.inverted-view]="isInvertedView"></canvas>
   </div>
 
   <!-- Multi-page thumbnail strip with drag-and-drop reordering -->
@@ -85,34 +85,173 @@
     </div>
   }
 
-  <div class="filter-controls-container">
+  <div class="editor-tabs-bar">
+    <div class="editor-tabs-group">
+      <button
+        type="button"
+        class="editor-tab-btn"
+        [class.active]="activeTab === 'filters'"
+        (click)="setTab('filters')"
+      >
+        <ion-icon name="color-wand-outline"></ion-icon>
+        <span>Filters</span>
+      </button>
+      <button
+        type="button"
+        class="editor-tab-btn"
+        [class.active]="activeTab === 'adjust'"
+        (click)="setTab('adjust')"
+      >
+        <ion-icon name="options-outline"></ion-icon>
+        <span>Adjust</span>
+        @if (hasActiveAdjustments()) {
+          <span class="tab-indicator-dot"></span>
+        }
+      </button>
+    </div>
+
+    @if (totalPages > 1) {
+      <button
+        type="button"
+        class="apply-all-btn"
+        (click)="applyToAllPages()"
+        title="Apply current filter and adjustments to all pages"
+      >
+        <ion-icon name="copy-outline"></ion-icon>
+        <span>Apply to all</span>
+      </button>
+    }
+  </div>
+
+  <div class="filter-controls-container" [hidden]="activeTab !== 'filters'">
+    @if (activeFilter === 'adaptive-threshold') {
+      <div class="filter-param-bar">
+        <span class="param-label">Sensitivity</span>
+        <input
+          type="range"
+          min="2"
+          max="20"
+          step="1"
+          [value]="bwSensitivity"
+          (input)="onBwSensitivityChange($event)"
+          class="param-slider"
+          aria-label="Threshold Sensitivity"
+        />
+        <span class="param-value">{{ bwSensitivity }}</span>
+      </div>
+    }
+    @if (activeFilter === 'brightness') {
+      <div class="filter-param-bar">
+        <span class="param-label">Brightness</span>
+        <input
+          type="range"
+          min="10"
+          max="80"
+          step="5"
+          [value]="brightnessLevel"
+          (input)="onBrightnessChange($event)"
+          class="param-slider"
+          aria-label="Brightness Level"
+        />
+        <span class="param-value">+{{ brightnessLevel }}</span>
+      </div>
+    }
+
     <div class="filter-controls">
-      <div class="filter-option" (click)="selectFilter('original')" [class.active]="activeFilter === 'original'">
-        Original
+      @for (filter of availableFilters; track filter.type) {
+        <div class="filter-tile"
+             (click)="selectFilter(filter.type)"
+             [class.active]="activeFilter === filter.type"
+             [attr.title]="filter.label">
+          <div class="filter-tile-thumb">
+            <img [src]="getFilterPreviewUrl(filter.type)" [alt]="filter.label" class="filter-thumb-img" />
+          </div>
+          <span class="filter-tile-label">{{ filter.label }}</span>
+        </div>
+      }
+    </div>
+  </div>
+
+  <div class="adjust-controls-container" [hidden]="activeTab !== 'adjust'">
+    @if (hasActiveAdjustments()) {
+      <div class="adjust-header">
+        <button type="button" class="reset-adjustments-btn" (click)="resetAdjustments()">
+          <ion-icon name="refresh-outline"></ion-icon>
+          <span>Reset</span>
+        </button>
       </div>
-      <div class="filter-option" (click)="selectFilter('grayscale')" [class.active]="activeFilter === 'grayscale'">
-        Gray
+    }
+    <div class="adjust-sliders-grid">
+      <div class="adjust-slider-row">
+        <div class="adjust-label-col">
+          <ion-icon name="sunny-outline"></ion-icon>
+          <span>Brightness</span>
+        </div>
+        <input
+          type="range"
+          min="-100"
+          max="100"
+          step="1"
+          [value]="manualAdjustments.brightness"
+          (input)="onAdjustmentChange('brightness', $event)"
+          class="param-slider"
+          aria-label="Brightness"
+        />
+        <span class="param-value">{{ manualAdjustments.brightness > 0 ? '+' + manualAdjustments.brightness : manualAdjustments.brightness }}</span>
       </div>
-      <div class="filter-option" (click)="selectFilter('adaptive-threshold')" [class.active]="activeFilter === 'adaptive-threshold'">
-        B&W
+
+      <div class="adjust-slider-row">
+        <div class="adjust-label-col">
+          <ion-icon name="contrast-outline"></ion-icon>
+          <span>Contrast</span>
+        </div>
+        <input
+          type="range"
+          min="-100"
+          max="100"
+          step="1"
+          [value]="manualAdjustments.contrast"
+          (input)="onAdjustmentChange('contrast', $event)"
+          class="param-slider"
+          aria-label="Contrast"
+        />
+        <span class="param-value">{{ manualAdjustments.contrast > 0 ? '+' + manualAdjustments.contrast : manualAdjustments.contrast }}</span>
       </div>
-      <div class="filter-option" (click)="selectFilter('high-contrast')" [class.active]="activeFilter === 'high-contrast'">
-        Contrast
+
+      <div class="adjust-slider-row">
+        <div class="adjust-label-col">
+          <ion-icon name="sparkles-outline"></ion-icon>
+          <span>Sharpness</span>
+        </div>
+        <input
+          type="range"
+          min="0"
+          max="100"
+          step="1"
+          [value]="manualAdjustments.sharpness"
+          (input)="onAdjustmentChange('sharpness', $event)"
+          class="param-slider"
+          aria-label="Sharpness"
+        />
+        <span class="param-value">{{ manualAdjustments.sharpness }}</span>
       </div>
-      <div class="filter-option" (click)="selectFilter('brightness')" [class.active]="activeFilter === 'brightness'">
-        Bright
-      </div>
-      <div class="filter-option" (click)="selectFilter('vibrant')" [class.active]="activeFilter === 'vibrant'">
-        Vibrant
-      </div>
-      <div class="filter-option" (click)="selectFilter('sepia')" [class.active]="activeFilter === 'sepia'">
-        Sepia
-      </div>
-      <div class="filter-option" (click)="selectFilter('print-bw')" [class.active]="activeFilter === 'print-bw'">
-        Print B&W
-      </div>
-      <div class="filter-option" (click)="selectFilter('invert')" [class.active]="activeFilter === 'invert'">
-        Invert
+
+      <div class="adjust-slider-row">
+        <div class="adjust-label-col">
+          <ion-icon name="color-palette-outline"></ion-icon>
+          <span>Saturation</span>
+        </div>
+        <input
+          type="range"
+          min="-100"
+          max="100"
+          step="1"
+          [value]="manualAdjustments.saturation"
+          (input)="onAdjustmentChange('saturation', $event)"
+          class="param-slider"
+          aria-label="Saturation"
+        />
+        <span class="param-value">{{ manualAdjustments.saturation > 0 ? '+' + manualAdjustments.saturation : manualAdjustments.saturation }}</span>
       </div>
     </div>
   </div>

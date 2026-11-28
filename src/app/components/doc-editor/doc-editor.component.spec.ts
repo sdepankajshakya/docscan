@@ -109,12 +109,62 @@ describe('DocEditorComponent - Multi-page', () => {
         expect(component.pageFilters).toEqual(['grayscale', 'original', 'sepia']);
     });
 
-    it('should automatically apply selected filter to all pages in the document', () => {
+    it('should apply selected filter only to the currently selected page by default', () => {
         component.currentPage = 0;
         component.selectFilter('high-contrast');
 
         expect(component.activeFilter).toBe('high-contrast');
+        expect(component.pageFilters).toEqual(['high-contrast', 'grayscale', 'sepia']);
+    });
+
+    it('should provide explicit applyToAllPages to propagate filter and adjustments across pages', async () => {
+        component.currentPage = 0;
+        component.selectFilter('high-contrast');
+        component.manualAdjustments = { brightness: 20, contrast: 15, sharpness: 0, saturation: 0 };
+
+        await component.applyToAllPages();
+
         expect(component.pageFilters).toEqual(['high-contrast', 'high-contrast', 'high-contrast']);
+        expect(component.pageAdjustments[1].brightness).toBe(20);
+        expect(component.pageAdjustments[2].contrast).toBe(15);
+    });
+
+    it('should restore previous state when applyToAllPages is cancelled', async () => {
+        component.currentPage = 0;
+        component.pageFilters = ['original', 'grayscale', 'sepia'];
+        component.pageAdjustments = [
+            { brightness: 10, contrast: 0, sharpness: 0, saturation: 0 },
+            { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 },
+            { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 }
+        ];
+
+        spyOn(docService, 'createFilteredThumbnail').and.callFake(async () => {
+            // Simulate user clicking cancel while processing
+            component.cancelExport();
+            return 'data:image/jpeg;base64,thumb';
+        });
+
+        await component.applyToAllPages();
+
+        // State must revert to original snapshot
+        expect(component.pageFilters).toEqual(['original', 'grayscale', 'sepia']);
+        expect(component.pageAdjustments[0].brightness).toBe(10);
+    });
+
+    it('should handle errors in applyToAllPages without corrupting page settings', async () => {
+        component.currentPage = 0;
+        component.pageFilters = ['original', 'grayscale', 'sepia'];
+
+        spyOn(docService, 'createFilteredThumbnail').and.rejectWith(new Error('Worker failure'));
+        const alertCtrl = (component as any).alertCtrl;
+        const alertSpy = spyOn(alertCtrl, 'create').and.returnValue(Promise.resolve({
+            present: () => Promise.resolve()
+        } as any));
+
+        await component.applyToAllPages();
+
+        expect(alertSpy).toHaveBeenCalled();
+        expect(component.pageFilters).toEqual(['original', 'grayscale', 'sepia']);
     });
 
     it('should not contain filter label or apply to all pages button in the template', () => {
@@ -159,6 +209,31 @@ describe('DocEditorComponent - Multi-page', () => {
             'pdf',
             jasmine.any(String)
         );
+        expect(router.navigate).toHaveBeenCalledWith(['/home'], { replaceUrl: true });
+    });
+
+    it('should warn user when saving an unlocked PDF that cannot retain password protection', async () => {
+        spyOn(docService, 'saveProcessedDocument').and.returnValue(Promise.resolve());
+        component.wasPasswordProtected = true;
+
+        const confirmSpy = spyOn<any>(component, 'confirmUnprotectedPdfSave').and.returnValue(Promise.resolve(false));
+
+        await component.save();
+
+        expect(confirmSpy).toHaveBeenCalled();
+        expect(docService.saveProcessedDocument).not.toHaveBeenCalled();
+        expect(router.navigate).not.toHaveBeenCalled();
+    });
+
+    it('should proceed to save when user confirms unprotected export of previously locked PDF', async () => {
+        spyOn(docService, 'saveProcessedDocument').and.returnValue(Promise.resolve());
+        component.wasPasswordProtected = true;
+
+        spyOn<any>(component, 'confirmUnprotectedPdfSave').and.returnValue(Promise.resolve(true));
+
+        await component.save();
+
+        expect(docService.saveProcessedDocument).toHaveBeenCalled();
         expect(router.navigate).toHaveBeenCalledWith(['/home'], { replaceUrl: true });
     });
 
@@ -377,6 +452,57 @@ describe('DocEditorComponent - Multi-page', () => {
         expect(component.getFilterDisplayName('grayscale')).toBe('Gray');
         expect(component.getFilterDisplayName('high-contrast')).toBe('Contrast');
         expect(component.getFilterDisplayName('print-bw')).toBe('Print B&W');
+    });
+
+    describe('Manual Adjustments UI & State', () => {
+        it('should allow switching between Filters and Adjust tabs', () => {
+            expect(component.activeTab).toBe('filters');
+            component.setTab('adjust');
+            expect(component.activeTab).toBe('adjust');
+            component.setTab('filters');
+            expect(component.activeTab).toBe('filters');
+        });
+
+        it('should update adjustment values and page adjustments when slider inputs change', () => {
+            component.currentPage = 0;
+            component.pageAdjustments = [
+                { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 },
+                { brightness: 0, contrast: 0, sharpness: 0, saturation: 0 }
+            ];
+
+            const mockEvent = {
+                target: { value: '25' }
+            } as any;
+
+            component.onAdjustmentChange('brightness', mockEvent);
+
+            expect(component.manualAdjustments.brightness).toBe(25);
+            expect(component.pageAdjustments[0].brightness).toBe(25);
+            expect(component.hasActiveAdjustments()).toBeTrue();
+        });
+
+        it('should reset adjustments to default values when resetAdjustments is called', () => {
+            component.currentPage = 0;
+            component.manualAdjustments = { brightness: 30, contrast: -20, sharpness: 40, saturation: 10 };
+            component.pageAdjustments = [{ ...component.manualAdjustments }];
+
+            const reapplySpy = spyOn(component, 'reapplyActiveFilter');
+
+            component.resetAdjustments();
+
+            expect(component.manualAdjustments).toEqual({ brightness: 0, contrast: 0, sharpness: 0, saturation: 0 });
+            expect(component.pageAdjustments[0]).toEqual({ brightness: 0, contrast: 0, sharpness: 0, saturation: 0 });
+            expect(component.hasActiveAdjustments()).toBeFalse();
+            expect(reapplySpy).toHaveBeenCalled();
+        });
+
+        it('should toggle inverted viewing mode without altering document filter state', () => {
+            expect(component.isInvertedView).toBeFalse();
+            component.toggleInvertView();
+            expect(component.isInvertedView).toBeTrue();
+            component.toggleInvertView();
+            expect(component.isInvertedView).toBeFalse();
+        });
     });
 });
 
