@@ -3,15 +3,17 @@
     display: flex;
     flex-direction: column;
     background: #000;
+    overflow: hidden;
 
     .header {
-        height: calc(60px + env(safe-area-inset-top));
+        height: calc(56px + env(safe-area-inset-top));
         display: flex;
         justify-content: space-between;
         align-items: center;
         padding: env(safe-area-inset-top) 10px 0 10px;
-        background: rgba(0, 0, 0, 0.9);
+        background: rgba(0, 0, 0, 0.95);
         border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+        z-index: 10;
 
         h2 {
             font-size: 17px;
@@ -24,19 +26,26 @@
 
         ion-button {
             --color: #fff;
+            min-width: 44px;
+            min-height: 44px;
         }
     }
 
     .instructions {
-        padding: 10px 15px;
+        padding: 8px 12px;
         text-align: center;
         color: #fff;
         font-size: 13px;
-        background: rgba(66, 133, 244, 0.9);
+        font-weight: 500;
+        background: rgba(66, 133, 244, 0.95);
+        z-index: 10;
     }
 
     .canvas-container {
         flex: 1;
+        position: relative;
+        width: 100%;
+        height: 100%;
         display: flex;
         justify-content: center;
         align-items: center;
@@ -45,16 +54,33 @@
         background: #000;
         touch-action: none;
         user-select: none;
-        cursor: grab;
-
-        &:active {
-            cursor: grabbing;
-        }
 
         canvas {
             display: block;
-            pointer-events: auto;
             touch-action: none;
+        }
+
+        .zoom-badge {
+            position: absolute;
+            top: 12px;
+            right: 12px;
+            background: rgba(0, 0, 0, 0.75);
+            color: #fff;
+            padding: 6px 12px;
+            border-radius: 20px;
+            font-size: 12px;
+            font-weight: 600;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            border: 1px solid rgba(255, 255, 255, 0.25);
+            cursor: pointer;
+            z-index: 20;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+
+            ion-icon {
+                font-size: 14px;
+            }
         }
     }
 
@@ -66,12 +92,14 @@
         padding: 10px 15px calc(10px + env(safe-area-inset-bottom)) 15px;
         background: rgba(0, 0, 0, 0.95);
         border-top: 1px solid rgba(255, 255, 255, 0.1);
+        z-index: 10;
 
         .action-btn {
             font-size: 13px;
             font-weight: 600;
             --border-radius: 20px;
-            height: 38px;
+            height: 40px;
+            min-height: 40px;
             margin: 0;
         }
 

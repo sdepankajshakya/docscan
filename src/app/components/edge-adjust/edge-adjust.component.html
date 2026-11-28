@@ -13,15 +13,23 @@
     {{ detectedCorners && detectedCorners.length === 4 ? 'Drag the corners to match the document edges' : 'No document detected. Drag corners to adjust manually' }}
   </div>
 
-  <div class="canvas-container" 
+  <div class="canvas-container" #canvasContainer
        (touchstart)="onTouchStart($event)"
        (touchmove)="onTouchMove($event)"
-       (touchend)="onTouchEnd()"
+       (touchend)="onTouchEnd($event)"
        (mousedown)="onMouseDown($event)"
        (mousemove)="onMouseMove($event)"
        (mouseup)="onMouseUp()"
-       (mouseleave)="onMouseUp()">
+       (mouseleave)="onMouseUp()"
+       (wheel)="onWheel($event)"
+       (dblclick)="onDoubleClick($event)">
     <canvas #canvas></canvas>
+    @if (zoomLevel > 1.05) {
+      <div class="zoom-badge" (click)="resetZoom()" title="Reset zoom">
+        <ion-icon name="refresh-outline"></ion-icon>
+        <span>{{ zoomLevel | number:'1.1-1' }}x • Reset</span>
+      </div>
+    }
   </div>
 
   <div class="bottom-actions">
