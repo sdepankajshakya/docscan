@@ -654,6 +654,97 @@ describe('EdgeDetectionService', () => {
                 expect(Math.abs(corners[3].y - 280)).toBeLessThanOrEqual(10);
             }
         });
+
+        it('should select outer full-frame paper edges rather than an inner printed table border', async () => {
+            const canvas = document.createElement('canvas');
+            canvas.width = 450;
+            canvas.height = 600;
+            const ctx = canvas.getContext('2d')!;
+
+            // Dark background surface
+            ctx.fillStyle = '#252525';
+            ctx.fillRect(0, 0, 450, 600);
+
+            // Dim full-frame sheet spanning ~84% width and ~94% height (top/bottom ~3% from frame edge)
+            ctx.fillStyle = '#8b92a8';
+            ctx.fillRect(36, 18, 378, 564);
+
+            // Printed table with crisp dark borders inside the sheet
+            ctx.strokeStyle = '#111111';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(85, 80, 280, 290);
+            for (let y = 120; y < 370; y += 40) {
+                ctx.beginPath();
+                ctx.moveTo(85, y);
+                ctx.lineTo(365, y);
+                ctx.stroke();
+            }
+
+            // Header & signature text outside the table
+            ctx.fillStyle = '#1a1a1a';
+            ctx.fillRect(130, 55, 190, 6);
+            ctx.fillRect(85, 405, 110, 5);
+            ctx.fillRect(265, 405, 100, 5);
+
+            const dataUrl = canvas.toDataURL('image/jpeg');
+            const corners = await service.detectDocumentEdges(dataUrl);
+
+            expect(corners).not.toBeNull();
+            if (corners) {
+                expect(corners.length).toBe(4);
+                // Must select outer paper (36, 18) -> (414, 582), NOT inner table (85, 80) -> (365, 370)
+                expect(Math.abs(corners[0].x - 36)).toBeLessThanOrEqual(12);
+                expect(Math.abs(corners[0].y - 18)).toBeLessThanOrEqual(12);
+                expect(Math.abs(corners[1].x - 414)).toBeLessThanOrEqual(12);
+                expect(Math.abs(corners[1].y - 18)).toBeLessThanOrEqual(12);
+                expect(Math.abs(corners[2].x - 414)).toBeLessThanOrEqual(12);
+                expect(Math.abs(corners[2].y - 582)).toBeLessThanOrEqual(12);
+                expect(Math.abs(corners[3].x - 36)).toBeLessThanOrEqual(12);
+                expect(Math.abs(corners[3].y - 582)).toBeLessThanOrEqual(12);
+            }
+        });
+
+        it('should prefer a centered leaflet over a border-touching keyboard at the corner', async () => {
+            const canvas = document.createElement('canvas');
+            canvas.width = 450;
+            canvas.height = 600;
+            const ctx = canvas.getContext('2d')!;
+
+            // Wood desk background
+            ctx.fillStyle = '#7a5230';
+            ctx.fillRect(0, 0, 450, 600);
+
+            // External keyboard cut off at bottom-right border
+            ctx.fillStyle = '#181818';
+            ctx.fillRect(220, 420, 230, 180);
+            ctx.fillStyle = '#2c2c2c';
+            for (let y = 435; y < 590; y += 28) {
+                for (let x = 235; x < 445; x += 28) {
+                    ctx.fillRect(x, y, 22, 22);
+                }
+            }
+
+            // Centered small folded leaflet
+            ctx.fillStyle = '#b8bcc4';
+            ctx.fillRect(150, 200, 140, 175);
+            ctx.fillStyle = '#333333';
+            for (let y = 220; y < 355; y += 16) {
+                ctx.fillRect(165, y, 105, 3);
+            }
+
+            const dataUrl = canvas.toDataURL('image/jpeg');
+            const corners = await service.detectDocumentEdges(dataUrl);
+
+            expect(corners).not.toBeNull();
+            if (corners) {
+                expect(corners.length).toBe(4);
+                // Must detect the centered leaflet (150, 200) -> (290, 375), NOT the keyboard
+                expect(Math.abs(corners[0].x - 150)).toBeLessThanOrEqual(12);
+                expect(Math.abs(corners[0].y - 200)).toBeLessThanOrEqual(12);
+                expect(Math.abs(corners[2].x - 290)).toBeLessThanOrEqual(12);
+                expect(Math.abs(corners[2].y - 375)).toBeLessThanOrEqual(12);
+            }
+        });
     });
 
     describe('perspectiveTransform', () => {

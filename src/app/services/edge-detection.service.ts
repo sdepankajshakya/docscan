@@ -323,7 +323,7 @@ export class EdgeDetectionService {
                                 const ha = cv.contourArea(hull);
 
                                 // Filter contours: keep sub-segments down to 0.3% for multi-segment merging (e.g. barcode snippets, crease folds)
-                                if (ha < 0.003 * totalArea || ha > 0.85 * totalArea) {
+                                if (ha < 0.003 * totalArea || ha > 0.94 * totalArea) {
                                     continue;
                                 }
 
@@ -454,7 +454,7 @@ export class EdgeDetectionService {
                             for (let j = 0; j < allCandidates.length; j++) {
                                 if (i === j) continue;
                                 const candB = allCandidates[j];
-                                if (candB.area > 1.15 * candA.area && candB.score >= 0.60) {
+                                if (candB.area > 1.15 * candA.area && candB.score >= 0.60 && candB.score >= candA.score - 0.08) {
                                     let insideCount = 0;
                                     for (const pt of candA.corners) {
                                         if (this.pointInPoly(pt.x, pt.y, candB.corners)) {
@@ -630,7 +630,7 @@ export class EdgeDetectionService {
         const ordered = this.orderPoints(rawPts);
 
         // 1. Border clearance: reject candidates hugging the outer photo boundary
-        const borderMargin = Math.max(10, Math.min(w, h) * 0.035);
+        const borderMargin = Math.max(4, Math.min(w, h) * 0.01);
         let touchBorderCount = 0;
         for (const p of ordered) {
             if (p.x <= borderMargin || p.x >= w - borderMargin ||
@@ -651,16 +651,16 @@ export class EdgeDetectionService {
         area = Math.abs(area) / 2;
         const areaRatio = area / totalArea;
 
-        // Document area range: 3.5% (receipts, notes) to 82%
-        if (areaRatio < 0.035 || areaRatio > 0.82) {
+        // Document area range: 3.5% (receipts, notes) to 92% (close-up full-page scans)
+        if (areaRatio < 0.035 || areaRatio > 0.92) {
             return null;
         }
-        // If one corner touches border, reject if it's a large background contour
+        // Reject large background contours if even one corner hugs the photo edge
         if (touchBorderCount >= 1 && areaRatio > 0.40) {
             return null;
         }
 
-        // 3. Spanning frame rejection: reject bounding boxes covering entire frame
+        // 3. Spanning frame rejection: reject bounding boxes covering essentially the entire frame
         let minX = w, maxX = 0, minY = h, maxY = 0;
         for (const p of ordered) {
             if (p.x < minX) minX = p.x;
@@ -670,7 +670,7 @@ export class EdgeDetectionService {
         }
         const spanW = (maxX - minX) / w;
         const spanH = (maxY - minY) / h;
-        if (spanW > 0.82 && spanH > 0.82) {
+        if (spanW > 0.96 && spanH > 0.96) {
             return null;
         }
 
@@ -705,9 +705,10 @@ export class EdgeDetectionService {
             return null;
         }
 
-        // 7. Edge support along perimeter
-        let edgeSupport = this.computeEdgeSupport(ordered, refEdges);
-        if (edgeSupport < 0.30) {
+        // 7. Edge support along perimeter (overall and per-side minimum)
+        const edgeStats = this.computeEdgeSupportStats(ordered, refEdges);
+        let edgeSupport = edgeStats.overall;
+        if (edgeSupport < 0.30 || edgeStats.minSide < 0.12) {
             return null;
         }
 
@@ -751,11 +752,13 @@ export class EdgeDetectionService {
     }
 
     /**
-     * Compute the fraction of points along the quadrilateral perimeter that align with detected edges.
+     * Compute the overall and minimum per-side fraction of points along the quadrilateral
+     * perimeter that align with detected edges.
      */
-    private computeEdgeSupport(orderedPts: Point[], edgeMat: any): number {
+    private computeEdgeSupportStats(orderedPts: Point[], edgeMat: any): { overall: number; minSide: number } {
         let hitCount = 0;
         let totalSamples = 0;
+        let minSide = 1;
         const w = edgeMat.cols;
         const h = edgeMat.rows;
 
@@ -764,12 +767,15 @@ export class EdgeDetectionService {
             const p2 = orderedPts[(i + 1) % 4];
             const len = this.dist(p1, p2);
             const steps = Math.max(10, Math.floor(len / 3));
+            let sideHits = 0;
+            let sideSamples = 0;
 
             for (let s = 1; s < steps; s++) {
                 const t = s / steps;
                 const x = Math.round(p1.x + (p2.x - p1.x) * t);
                 const y = Math.round(p1.y + (p2.y - p1.y) * t);
                 totalSamples++;
+                sideSamples++;
 
                 let hit = false;
                 for (let dy = -3; dy <= 3 && !hit; dy++) {
@@ -784,10 +790,19 @@ export class EdgeDetectionService {
                         }
                     }
                 }
-                if (hit) hitCount++;
+                if (hit) {
+                    hitCount++;
+                    sideHits++;
+                }
+            }
+            if (sideSamples > 0) {
+                minSide = Math.min(minSide, sideHits / sideSamples);
             }
         }
-        return totalSamples > 0 ? (hitCount / totalSamples) : 0;
+        return {
+            overall: totalSamples > 0 ? (hitCount / totalSamples) : 0,
+            minSide: totalSamples > 0 ? minSide : 0
+        };
     }
 
     /**
